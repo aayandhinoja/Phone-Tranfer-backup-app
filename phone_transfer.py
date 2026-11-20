@@ -1,0 +1,730 @@
+"""Phone Transfer - a File Explorer-style window for this PC and an Android phone over USB-C.
+
+Run:  python phone_transfer.py
+Needs: adb.exe in ./platform-tools (or on PATH), USB debugging on the phone, Microsoft Edge,
+       pip install Pillow
+The UI (ui.html) runs in an Edge app window; this file is the local backend that talks to
+the phone through ADB and to Windows (Recycle Bin, clipboard, Explorer windows)."""
+import ctypes, hashlib, json, mimetypes, os, secrets, shutil, socket, subprocess, sys, tempfile, threading, time
+from ctypes import wintypes
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+from PIL import Image, ImageOps
+
+try:  # physical pixels, so screen coordinates from the page line up with WindowFromPoint
+    ctypes.windll.shcore.SetProcessDpiAwareness(2)
+except Exception:
+    pass
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ADB = next((p for p in [os.path.join(HERE, "platform-tools", "adb.exe"),
+                        os.path.join(HERE, "adb.exe"), shutil.which("adb")]
+            if p and os.path.exists(p)), None)
+NOWIN = 0x08000000
+PHONE_ROOT = "/sdcard"
+HOME = os.path.expanduser("~")
+CACHE = os.path.join(tempfile.gettempdir(), "phone_transfer_cache")
+TOKEN = secrets.token_urlsafe(16)
+IMAGE_EXT = {"jpg", "jpeg", "png", "gif", "webp", "bmp", "tif", "tiff", "ico"}
+os.makedirs(CACHE, exist_ok=True)
+
+
+# ============================================================ ADB / phone
+def adb(*args, timeout=None):
+    r = subprocess.run([ADB, *args], capture_output=True, text=True, encoding="utf-8",
+                       errors="replace", creationflags=NOWIN, timeout=timeout)
+    return r.returncode, (r.stdout + r.stderr).strip()
+
+
+def sh(cmd, timeout=None):
+    return adb("shell", cmd, timeout=timeout)
+
+
+def q(s):
+    """Quote for the phone's shell."""
+    return "'" + s.replace("'", "'\\''") + "'"
+
+
+def dslash(path):
+    """/sdcard is a symlink: tools like find and du only descend into it with a trailing slash."""
+    return path.rstrip("/") + "/"
+
+
+_status = {"t": 0, "v": None}
+_status_lock = threading.Lock()
+
+
+def phone_status():
+    with _status_lock:
+        if time.time() - _status["t"] < 2 and _status["v"]:
+            return _status["v"]
+        code, out = adb("devices", timeout=10)
+        devs = [l for l in out.splitlines()[1:] if l.strip() and not l.startswith("*")]
+        if not devs:
+            v = {"state": "none"}
+        elif "unauthorized" in devs[0]:
+            v = {"state": "unauthorized"}
+        elif "offline" in devs[0]:
+            v = {"state": "none"}
+        else:
+            _, info = sh("getprop ro.product.manufacturer; getprop ro.product.model; df -k " + PHONE_ROOT + "/", timeout=10)
+            lines = info.splitlines()
+            name = " ".join(x.strip() for x in lines[:2] if x.strip()).title().replace("Nothing A142", "Nothing Phone (2a)")
+            total = free = 0
+            try:
+                parts = lines[-1].split(); total, free = int(parts[1]) * 1024, int(parts[3]) * 1024
+            except (IndexError, ValueError):
+                pass
+            v = {"state": "ok", "name": name or "Phone", "total": total, "free": free}
+        _status.update(t=time.time(), v=v)
+        return v
+
+
+# ============================================================ listing
+def list_dir(loc, path):
+    out = []
+    if loc == "pc":
+        with os.scandir(path) as it:
+            for e in it:
+                try:
+                    st = e.stat()
+                    if st.st_file_attributes & 0x6:   # hidden/system: Explorer hides these by default
+                        continue
+                    out.append({"name": e.name, "dir": e.is_dir(), "size": 0 if e.is_dir() else st.st_size,
+                                "mtime": int(st.st_mtime)})
+                except OSError:
+                    pass
+        return out
+    code, text = sh(f'find {q(dslash(path))} -mindepth 1 -maxdepth 1 -exec stat -c "%F|%s|%Y|%n" {{}} + 2>/dev/null')
+    if code and "|" not in text:
+        raise OSError(f"Can't open {path} on the phone")
+    for line in text.splitlines():
+        p = line.split("|", 3)
+        if len(p) == 4 and p[1].isdigit():
+            name = p[3].rstrip("/").rsplit("/", 1)[-1]
+            if name.startswith("."):
+                continue
+            out.append({"name": name, "dir": p[0] == "directory", "size": 0 if p[0] == "directory" else int(p[1]),
+                        "mtime": int(p[2])})
+    return out
+
+
+def pjoin(loc, path, name):
+    return os.path.join(path, name) if loc == "pc" else path.rstrip("/") + "/" + name
+
+
+def pbase(loc, path):
+    return os.path.basename(path.rstrip("\\/")) if loc == "pc" else path.rstrip("/").rsplit("/", 1)[-1]
+
+
+def exists(loc, path):
+    if loc == "pc":
+        return os.path.exists(path)
+    code, out = sh(f"[ -e {q(path)} ] && echo y")
+    return out.strip() == "y"
+
+
+def is_dir(loc, path):
+    if loc == "pc":
+        return os.path.isdir(path)
+    code, out = sh(f"[ -d {q(path)} ] && echo y")
+    return out.strip() == "y"
+
+
+def drive_label(d):
+    buf = ctypes.create_unicode_buffer(261)
+    ok = ctypes.windll.kernel32.GetVolumeInformationW(d, buf, 261, None, None, None, None, 0)
+    return f"{(buf.value if ok and buf.value else 'Local Disk')} ({d[:2]})"
+
+
+def drives():
+    out = []
+    mask = ctypes.windll.kernel32.GetLogicalDrives()
+    for i in range(26):
+        if mask >> i & 1:
+            d = f"{chr(65 + i)}:\\"
+            try:
+                u = shutil.disk_usage(d)
+                out.append({"path": d, "label": drive_label(d), "total": u.total, "free": u.free,
+                            "system": d.upper().startswith(os.environ.get("SystemDrive", "C:").upper())})
+            except OSError:
+                pass
+    return out
+
+
+def known_folders():
+    names = ["Desktop", "Downloads", "Documents", "Pictures", "Music", "Videos"]
+    ids = {"Desktop": 0x10, "Documents": 0x05, "Pictures": 0x27, "Music": 0x0D, "Videos": 0x0E}
+    out = []
+    for n in names:
+        p = os.path.join(HOME, n)
+        if n in ids:   # honours OneDrive / moved folders
+            buf = ctypes.create_unicode_buffer(260)
+            if ctypes.windll.shell32.SHGetFolderPathW(0, ids[n], 0, 0, buf) == 0:
+                p = buf.value
+        if os.path.isdir(p):
+            out.append({"name": n, "path": p})
+    return out
+
+
+# ============================================================ measuring (Properties + progress)
+def count_tree(loc, path, st):
+    """Adds files/dirs/bytes under path into dict st, live. Stops early if st['stop']."""
+    if loc == "pc":
+        if os.path.isfile(path):
+            st["files"] += 1; st["bytes"] += os.path.getsize(path); return
+        for root, dirs, files in os.walk(path):
+            if st.get("stop"): return
+            st["dirs"] += len(dirs)
+            for f in files:
+                try:
+                    st["bytes"] += os.path.getsize(os.path.join(root, f)); st["files"] += 1
+                except OSError:
+                    pass
+        return
+    if not is_dir("phone", path):
+        code, out = sh(f"stat -c %s {q(path)}")
+        if out.strip().isdigit():
+            st["files"] += 1; st["bytes"] += int(out.strip())
+        return
+    # stream one size per line so the numbers count up while big folders are scanned
+    cmd = f"find {q(dslash(path))} -type f -print0 2>/dev/null | xargs -0 stat -c %s 2>/dev/null"
+    p = subprocess.Popen([ADB, "shell", cmd], stdout=subprocess.PIPE, text=True, creationflags=NOWIN)
+    for line in p.stdout:
+        if st.get("stop"):
+            p.kill(); return
+        line = line.strip()
+        if line.isdigit():
+            st["files"] += 1; st["bytes"] += int(line)
+    p.wait()
+    _, out = sh(f"find {q(dslash(path))} -mindepth 1 -type d 2>/dev/null | wc -l")
+    if out.strip().isdigit():
+        st["dirs"] += int(out.strip())
+
+
+def bytes_at(loc, path):
+    """Bytes currently present at path (file or folder). Used to watch a copy grow."""
+    if loc == "pc":
+        if os.path.isfile(path): return os.path.getsize(path)
+        tot = 0
+        for root, _, files in os.walk(path):
+            for f in files:
+                try: tot += os.path.getsize(os.path.join(root, f))
+                except OSError: pass
+        return tot
+    _, out = sh(f"du -s -k {q(dslash(path))} 2>/dev/null || du -s -k {q(path)} 2>/dev/null")
+    try: return int(out.split()[0]) * 1024
+    except (IndexError, ValueError): return 0
+
+
+# ============================================================ copy / move / delete
+def unique_name(loc, folder, name):
+    """'name (2).ext' like Explorer's Keep both."""
+    stem, ext = (name, "") if "." not in name[1:] else (name.rsplit(".", 1)[0], "." + name.rsplit(".", 1)[1])
+    n = 2
+    while exists(loc, pjoin(loc, folder, f"{stem} ({n}){ext}")):
+        n += 1
+    return f"{stem} ({n}){ext}"
+
+
+def remove(loc, path, recycle=True):
+    if loc == "pc":
+        if recycle:
+            return recycle_bin([path])
+        shutil.rmtree(path) if os.path.isdir(path) else os.remove(path)
+    else:
+        code, out = sh(f"rm -rf {q(path)}")
+        if code:
+            raise OSError(out or "delete failed")
+
+
+class SHFILEOPSTRUCTW(ctypes.Structure):
+    _fields_ = [("hwnd", wintypes.HWND), ("wFunc", ctypes.c_uint), ("pFrom", wintypes.LPCWSTR),
+                ("pTo", wintypes.LPCWSTR), ("fFlags", ctypes.c_ushort), ("fAnyOperationsAborted", wintypes.BOOL),
+                ("hNameMappings", ctypes.c_void_p), ("lpszProgressTitle", wintypes.LPCWSTR)]
+
+
+def recycle_bin(paths):
+    """Send PC files to the Recycle Bin (undoable), like Explorer's Delete."""
+    op = SHFILEOPSTRUCTW(wFunc=3, pFrom="\0".join(paths) + "\0\0", fFlags=0x0040 | 0x0010 | 0x0400 | 0x0004)
+    r = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+    if r:
+        raise OSError(f"Couldn't move to the Recycle Bin (code {r})")
+
+
+def same_or_inside(loc, src, dst_dir):
+    if loc == "pc":
+        a, b = os.path.normcase(os.path.abspath(src)), os.path.normcase(os.path.abspath(dst_dir))
+        return b == a or b.startswith(a.rstrip("\\") + "\\")
+    a, b = src.rstrip("/"), dst_dir.rstrip("/")
+    return b == a or b.startswith(a + "/")
+
+
+JOBS, JOBS_LOCK = {}, threading.Lock()
+
+
+def new_job(**kw):
+    prune_jobs()
+    jid = secrets.token_hex(6)
+    job = dict(id=jid, state="measuring", i=0, n=0, total=0, done=0, cur=0, errors=[], cancel=False,
+               proc=None, t0=time.time(), name="", finished_at=None, **kw)
+    with JOBS_LOCK:
+        JOBS[jid] = job
+    return job
+
+
+def prune_jobs():
+    now = time.time()
+    with JOBS_LOCK:
+        for k in [k for k, j in JOBS.items() if j["finished_at"] and now - j["finished_at"] > 600]:
+            del JOBS[k]
+
+
+def public_job(j):
+    return {k: (sorted(v) if isinstance(v, set) else v) for k, v in j.items()
+            if k not in ("proc", "procs", "items", "uploads", "paths")}
+
+
+# ------------------------------------------------------------ "Copy to..." with verify + chunks
+def file_map(loc, root):
+    """{relative/path: size} for every file under root (or {name: size} if root is a file)."""
+    out = {}
+    if loc == "pc":
+        if os.path.isfile(root):
+            return {os.path.basename(root): os.path.getsize(root)}
+        if not os.path.isdir(root):
+            return out
+        for d, _, files in os.walk(root):
+            for f in files:
+                p = os.path.join(d, f)
+                try: out[os.path.relpath(p, root).replace("\\", "/")] = os.path.getsize(p)
+                except OSError: pass
+        return out
+    if not exists("phone", root):
+        return out
+    if not is_dir("phone", root):
+        code, o = sh(f"stat -c %s {q(root)}")
+        return {pbase("phone", root): int(o)} if o.strip().isdigit() else {}
+    base = dslash(root)
+    p = subprocess.Popen([ADB, "shell", f"find {q(base)} -type f -print0 2>/dev/null | xargs -0 stat -c '%s|%n' 2>/dev/null"],
+                         stdout=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", creationflags=NOWIN)
+    for line in p.stdout:
+        size, _, name = line.rstrip("\n").partition("|")
+        if size.isdigit() and name.startswith(base):
+            out[name[len(base):]] = int(size)
+    p.wait()
+    return out
+
+
+def run_procs(job, args):
+    p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                         encoding="utf-8", errors="replace", creationflags=NOWIN)
+    job["procs"].add(p)
+    out, _ = p.communicate()
+    job["procs"].discard(p)
+    if job.get("cancel"):
+        raise InterruptedError("Cancelled")
+    return p.returncode, out
+
+
+def copy_files(job, src_loc, src_root, dst_loc, dst_root, rels, src_is_file):
+    """Copy the given relative files, grouped per folder so each adb call moves many files."""
+    from concurrent.futures import ThreadPoolExecutor
+    groups = {}
+    for r in rels:
+        groups.setdefault(r.rsplit("/", 1)[0] if "/" in r else "", []).append(r)
+    batches = []
+    for d, files in groups.items():
+        cur, length = [], 0
+        for r in files:
+            if cur and (length > 20000 or len(cur) >= 200):
+                batches.append((d, cur)); cur, length = [], 0
+            cur.append(r); length += len(r) + len(src_root) + 4
+        if cur: batches.append((d, cur))
+
+    def src_of(r):
+        return src_root if src_is_file else pjoin(src_loc, src_root, r.replace("/", "\\") if src_loc == "pc" else r)
+
+    def dst_dir(d):
+        if not d: return dst_root
+        return pjoin(dst_loc, dst_root, d.replace("/", "\\") if dst_loc == "pc" else d)
+
+    def do(batch):
+        d, files = batch
+        if job["cancel"]: raise InterruptedError("Cancelled")
+        target = dst_dir(d)
+        srcs = [src_of(r) for r in files]
+        if dst_loc == "pc": os.makedirs(target, exist_ok=True)
+        else: sh(f"mkdir -p {q(target)}")
+        if src_loc == "phone" and dst_loc == "pc":
+            code, out = run_procs(job, [ADB, "pull", "-a", *srcs, target])
+        elif src_loc == "pc" and dst_loc == "phone":
+            code, out = run_procs(job, [ADB, "push", *srcs, target + "/"])
+        elif src_loc == dst_loc == "phone":
+            code, out = run_procs(job, [ADB, "shell", "cp -p " + " ".join(q(x) for x in srcs) + " " + q(target + "/")])
+        else:
+            code, out = 0, ""
+            for x in srcs:
+                if job["cancel"]: raise InterruptedError("Cancelled")
+                shutil.copy2(x, os.path.join(target, os.path.basename(x)))
+        if code:
+            job["log"].append(out.strip().splitlines()[-1] if out.strip() else "copy failed")
+        job["files_done"] += len(files)
+
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        list(ex.map(do, batches))
+
+
+def run_backup(job):
+    """Scan -> copy (whole or in chunks) -> verify, for each selected file/folder."""
+    src_loc, dst_loc, dst = job["src_loc"], job["dst_loc"], job["dst"]
+    chunk = int(float(job.get("chunk_gb") or 0) * 1024 ** 3)
+    job.update(procs=set(), log=[], files_done=0, results=[], chunk_i=0, chunk_n=0, files_total=0)
+    try:
+        plan = []
+        job["state"] = "scanning"
+        if src_loc == dst_loc:
+            inside = [pbase(src_loc, p) for p in job["paths"] if same_or_inside(src_loc, p, dst)]
+            if inside:
+                raise ValueError(f"Can't copy “{inside[0]}” into itself. Pick a folder outside it.")
+        for p in job["paths"]:
+            if job["cancel"]: raise InterruptedError("Cancelled")
+            name = pbase(src_loc, p)
+            job["name"] = name
+            src_map = file_map(src_loc, p)
+            single = len(src_map) == 1 and not is_dir(src_loc, p)
+            dst_root = dst if single else pjoin(dst_loc, dst, name)
+            have = file_map(dst_loc, pjoin(dst_loc, dst, name))   # exact sizes, for files and folders
+            todo = [r for r, sz in src_map.items() if have.get(r) != sz]     # same size already there = done (resume)
+            plan.append(dict(path=p, name=name, single=single, dst_root=dst_root, src_map=src_map, todo=todo,
+                             skipped=len(src_map) - len(todo)))
+            job["total"] += sum(src_map[r] for r in todo); job["files_total"] += len(todo)
+        # split the work into chunks of about chunk bytes (one chunk if chunking is off)
+        chunks = []
+        for it in plan:
+            cur, cur_b = [], 0
+            for r in sorted(it["todo"]):
+                sz = it["src_map"][r]
+                if chunk and cur and cur_b + sz > chunk:
+                    chunks.append((it, cur)); cur, cur_b = [], 0
+                cur.append(r); cur_b += sz
+            if cur: chunks.append((it, cur))
+        job.update(state="copying", chunk_n=len(chunks), t0=time.time())
+        for ci, (it, rels) in enumerate(chunks):
+            if job["cancel"]: raise InterruptedError("Cancelled")
+            job.update(chunk_i=ci, name=it["name"])
+            chunk_bytes = sum(it["src_map"][r] for r in rels)
+            stop = threading.Event()
+            watch_root = pjoin(dst_loc, dst, it["name"])
+            if dst_loc == "pc":
+                targets = [watch_root] if it["single"] else [os.path.join(it["dst_root"], *r.split("/")) for r in rels]
+                base0 = 0
+            else:
+                base0 = bytes_at(dst_loc, watch_root) if exists(dst_loc, watch_root) else 0
+
+            def watch(base0=base0, cap=chunk_bytes, root=watch_root):
+                while not stop.wait(1.5):
+                    try:
+                        if dst_loc == "pc":   # stat only the files this chunk is writing
+                            got = sum(os.path.getsize(t) for t in targets if os.path.exists(t))
+                        else:                 # one du call on the phone
+                            got = bytes_at(dst_loc, root) - base0
+                        job["cur"] = max(0, min(got, cap))
+                    except OSError: pass
+            threading.Thread(target=watch, daemon=True).start()
+            try:
+                whole = (not chunk and len(rels) == len(it["src_map"]) and not it["single"]
+                         and not exists(dst_loc, it["dst_root"]))
+                if whole:   # nothing there yet: one adb call for the whole folder is fastest
+                    code, out = run_procs(job, [ADB, "pull", "-a", it["path"], it["dst_root"]] if src_loc == "phone" and dst_loc == "pc"
+                                          else [ADB, "push", it["path"], it["dst_root"]] if src_loc == "pc" and dst_loc == "phone"
+                                          else [ADB, "shell", f"cp -rp {q(it['path'])} {q(it['dst_root'])}"] if src_loc == dst_loc == "phone"
+                                          else ["cmd", "/c", "exit", "0"])
+                    if src_loc == dst_loc == "pc":
+                        shutil.copytree(it["path"], it["dst_root"], dirs_exist_ok=True)
+                    if code: job["log"].append(out.strip().splitlines()[-1] if out.strip() else "copy failed")
+                    job["files_done"] += len(rels)
+                else:
+                    src_root = it["path"]
+                    copy_files(job, src_loc, src_root, dst_loc, it["dst_root"], rels, it["single"])
+            finally:
+                stop.set()
+            job["done"] += chunk_bytes; job["cur"] = 0
+            if chunk:   # check this chunk landed before moving on; retry anything missing once
+                job["state"] = "verifying chunk"
+                got = file_map(dst_loc, it["dst_root"] if not it["single"] else pjoin(dst_loc, dst, it["name"]))
+                if it["single"]: got = {it["name"]: got.get(it["name"], next(iter(got.values()), None))}
+                bad = [r for r in rels if got.get(r) != it["src_map"][r]]
+                if bad:
+                    copy_files(job, src_loc, it["path"], dst_loc, it["dst_root"], bad, it["single"])
+                job["state"] = "copying"
+        # final verification: every source file must be at the destination with the same size
+        job["state"] = "verifying"
+        for it in plan:
+            target = pjoin(dst_loc, dst, it["name"])
+            got = file_map(dst_loc, target)
+            if it["single"]:
+                got = {it["name"]: next(iter(got.values()), None)} if got else {}
+            missing = [r for r in it["src_map"] if r not in got]
+            wrong = [r for r in it["src_map"] if r in got and got[r] != it["src_map"][r]]
+            job["results"].append(dict(name=it["name"], target=target, files=len(it["src_map"]),
+                                       bytes=sum(it["src_map"].values()), skipped=it["skipped"],
+                                       missing=missing[:50], missing_n=len(missing),
+                                       wrong=wrong[:50], wrong_n=len(wrong), ok=not missing and not wrong))
+        job["state"] = "done"
+    except InterruptedError:
+        for p in list(job["procs"]):
+            try: p.kill()
+            except OSError: pass
+        job["state"] = "cancelled"
+    except Exception as e:
+        job["errors"].append(str(e)); job["state"] = "failed"
+    job["finished_at"] = time.time()
+    if job["state"] != "done":   # don't leave adb running after a cancel or failure
+        for p in list(job["procs"]):
+            try: p.kill()
+            except OSError: pass
+
+
+# ============================================================ cache: thumbnails / raw phone files
+_pull_sem = threading.Semaphore(3)
+_pull_locks, _pull_locks_lock = {}, threading.Lock()
+
+
+def local_copy(loc, path, mtime=""):
+    if loc == "pc":
+        return path
+    key = hashlib.md5(f"{path}|{mtime}".encode()).hexdigest()[:16]
+    d = os.path.join(CACHE, "files", key); local = os.path.join(d, pbase("phone", path))
+    with _pull_locks_lock:
+        lock = _pull_locks.setdefault(local, threading.Lock())
+    with lock:   # two requests for the same file (preview + thumbnail) must not pull into one .part
+        if os.path.exists(local):
+            return local
+        os.makedirs(d, exist_ok=True)
+        with _pull_sem:
+            code, out = adb("pull", "-a", path, local + ".part")
+            if code:
+                raise OSError(out)
+            os.replace(local + ".part", local)
+    return local
+
+
+def thumbnail(loc, path, mtime, size):
+    key = hashlib.md5(f"{loc}|{path}|{mtime}|{size}".encode()).hexdigest()
+    out = os.path.join(CACHE, "thumbs", key + ".jpg")
+    if not os.path.exists(out):
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        im = Image.open(local_copy(loc, path, mtime))
+        im = ImageOps.exif_transpose(im); w, h = im.size
+        im.thumbnail((size, size))
+        if im.mode not in ("RGB", "L"):
+            bg = Image.new("RGB", im.size, (32, 32, 32)); bg.paste(im, mask=im.convert("RGBA").split()[-1]); im = bg
+        im.save(out, "JPEG", quality=85)
+        with open(out + ".dim", "w") as f: f.write(f"{w}x{h}")
+    return out
+
+
+# ============================================================ HTTP API
+PROPS = {}
+LAST_PING = {"t": time.time(), "seen": False}
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def send(self, code, body=b"", ctype="application/json", headers=None):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (headers or {}).items(): self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD": self.wfile.write(body)
+
+    def js(self, obj, code=200):
+        self.send(code, json.dumps(obj).encode())
+
+    def body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        return json.loads(self.rfile.read(n) or b"{}")
+
+    def authed(self, qs):
+        return self.headers.get("X-Token") == TOKEN or qs.get("t", [""])[0] == TOKEN
+
+    def do_GET(self):
+        u = urlparse(self.path); qs = parse_qs(u.query); g = lambda k, d="": qs.get(k, [d])[0]
+        if u.path == "/":
+            with open(os.path.join(HERE, "ui.html"), "rb") as f:
+                return self.send(200, f.read().replace(b"__TOKEN__", TOKEN.encode()), "text/html; charset=utf-8")
+        if not self.authed(qs):
+            return self.js({"error": "forbidden"}, 403)
+        try:
+            if u.path == "/api/ping":
+                LAST_PING.update(t=time.time(), seen=True); return self.js({"ok": True})
+            if u.path == "/api/status":
+                return self.js({"phone": phone_status(), "drives": drives(), "folders": known_folders()})
+            if u.path == "/api/list":
+                loc, path = g("loc"), g("path")
+                if loc == "phone" and phone_status()["state"] != "ok":
+                    return self.js({"error": "phone", "message": "Your phone isn't connected."}, 409)
+                return self.js({"rows": list_dir(loc, path)})
+            if u.path == "/api/job":
+                j = JOBS.get(g("id"))
+                return self.js(public_job(j) if j else {"error": "gone"})
+            if u.path == "/api/props":
+                st = PROPS.get(g("id"))
+                return self.js({k: v for k, v in st.items() if k != "stop"} if st else {"error": "gone"})
+            if u.path == "/api/thumb":
+                p = thumbnail(g("loc"), g("path"), g("m"), int(g("s", "256")))
+                dim = open(p + ".dim").read() if os.path.exists(p + ".dim") else ""
+                with open(p, "rb") as f:
+                    return self.send(200, f.read(), "image/jpeg", {"X-Dimensions": dim})
+            if u.path == "/api/raw":
+                loc, path = g("loc"), g("path")
+                local = local_copy(loc, path, g("m"))
+                limit = int(g("limit", "0") or 0)
+                ctype = mimetypes.guess_type(local)[0] or "application/octet-stream"
+                size = os.path.getsize(local)
+                with open(local, "rb") as f:
+                    if limit:
+                        return self.send(200, f.read(limit), ctype)
+                    self.send_response(200)
+                    self.send_header("Content-Type", ctype); self.send_header("Content-Length", str(size))
+                    self.send_header("Content-Disposition", f"inline; filename*=UTF-8''{os.path.basename(local)}")
+                    self.end_headers()
+                    shutil.copyfileobj(f, self.wfile, 1 << 20)
+                return
+            return self.js({"error": "not found"}, 404)
+        except Exception as e:
+            return self.js({"error": "failed", "message": str(e)}, 500)
+
+    def do_POST(self):
+        u = urlparse(self.path); qs = parse_qs(u.query)
+        if not self.authed(qs):
+            return self.js({"error": "forbidden"}, 403)
+        try:
+            b = self.body()
+            if u.path == "/api/backup":
+                job = new_job(kind="backup", src_loc=b["src_loc"], paths=b["paths"], dst_loc=b["dst_loc"],
+                              dst=b["dst"], chunk_gb=b.get("chunk_gb", 0), dst_title=b.get("dst_title", ""))
+                threading.Thread(target=run_backup, args=(job,), daemon=True).start()
+                return self.js({"id": job["id"]})
+            if u.path == "/api/cancel":
+                job = JOBS.get(b["id"])
+                if job:
+                    job["cancel"] = True
+                    for p in list(job.get("procs") or ()):
+                        try: p.kill()
+                        except OSError: pass
+                return self.js({"ok": True})
+            if u.path == "/api/mkdir":
+                loc, path, name = b["loc"], b["path"], b.get("name") or "New folder"
+                if exists(loc, pjoin(loc, path, name)):
+                    name = unique_name(loc, path, name)
+                if loc == "pc":
+                    os.makedirs(pjoin(loc, path, name))
+                else:
+                    code, out = sh(f"mkdir -p {q(pjoin(loc, path, name))}")
+                    if code: raise OSError(out)
+                return self.js({"name": name})
+            if u.path == "/api/rename":
+                loc, path, old, new = b["loc"], b["path"], b["old"], b["new"].strip()
+                if not new or any(c in new for c in '\\/:*?"<>|'):
+                    return self.js({"error": "bad", "message": 'A name can\'t contain \\ / : * ? " < > |'}, 400)
+                if new != old and exists(loc, pjoin(loc, path, new)) and new.lower() != old.lower():
+                    return self.js({"error": "exists", "message": f"There's already an item named \"{new}\" here."}, 409)
+                if loc == "pc":
+                    os.rename(pjoin(loc, path, old), pjoin(loc, path, new))
+                else:
+                    code, out = sh(f"mv {q(pjoin(loc, path, old))} {q(pjoin(loc, path, new))}")
+                    if code: raise OSError(out)
+                return self.js({"ok": True})
+            if u.path == "/api/delete":
+                loc, paths = b["loc"], b["paths"]
+                errs = []
+                if loc == "pc":
+                    try: recycle_bin(paths)
+                    except OSError as e: errs.append(str(e))
+                else:
+                    for p in paths:
+                        try: remove("phone", p)
+                        except OSError as e: errs.append(f"{pbase('phone', p)}: {e}")
+                return self.js({"errors": errs})
+            if u.path == "/api/open":
+                loc, path = b["loc"], b["path"]
+                os.startfile(local_copy(loc, path, b.get("m", "")))
+                return self.js({"ok": True})
+            if u.path == "/api/reveal":
+                subprocess.Popen(["explorer", b["path"]], creationflags=NOWIN)
+                return self.js({"ok": True})
+            if u.path == "/api/props":
+                pid = secrets.token_hex(6)
+                st = PROPS[pid] = dict(files=0, dirs=0, bytes=0, done=False, stop=False, t=time.time())
+
+                def work():
+                    for p in b["paths"]:
+                        if st["stop"]: break
+                        try:
+                            if b["loc"] == "phone" or os.path.isdir(p):
+                                count_tree(b["loc"], p, st)
+                            else:
+                                st["files"] += 1; st["bytes"] += os.path.getsize(p)
+                        except Exception as e:
+                            st["error"] = str(e)
+                    st["done"] = True
+                threading.Thread(target=work, daemon=True).start()
+                return self.js({"id": pid})
+            if u.path == "/api/props_stop":
+                if b.get("id") in PROPS: PROPS.pop(b["id"])["stop"] = True
+                return self.js({"ok": True})
+            return self.js({"error": "not found"}, 404)
+        except Exception as e:
+            return self.js({"error": "failed", "message": str(e)}, 500)
+
+
+# ============================================================ launch
+def find_edge():
+    for base in (os.environ.get("ProgramFiles(x86)", ""), os.environ.get("ProgramFiles", ""),
+                 os.environ.get("LOCALAPPDATA", "")):
+        p = os.path.join(base, "Microsoft", "Edge", "Application", "msedge.exe")
+        if os.path.exists(p):
+            return p
+    return None
+
+
+def main():
+    if not ADB:
+        ctypes.windll.user32.MessageBoxW(0, "Put Android 'platform-tools' next to phone_transfer.py.",
+                                         "Phone Transfer", 0x10)
+        return
+    adb("start-server")
+    s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
+    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    server.daemon_threads = True
+    url = f"http://127.0.0.1:{port}/"
+    edge = find_edge()
+    if "--no-window" not in sys.argv:
+        if edge:
+            subprocess.Popen([edge, f"--app={url}", "--window-size=1380,860",
+                              f"--user-data-dir={os.path.join(CACHE, 'edge-profile')}", "--no-first-run",
+                              "--disable-features=Translate"], creationflags=NOWIN)
+        else:
+            import webbrowser; webbrowser.open(url)
+
+        def watchdog():   # quit when the window has been closed for a while
+            while True:
+                time.sleep(3)
+                busy = any(not j["finished_at"] for j in list(JOBS.values()))
+                # Edge slows timers in minimized windows to about once a minute, so allow a long gap
+                if LAST_PING["seen"] and not busy and time.time() - LAST_PING["t"] > 150:
+                    os._exit(0)
+        threading.Thread(target=watchdog, daemon=True).start()
+    print(f"Phone Transfer running at {url}?t={TOKEN}" if "--no-window" in sys.argv else f"Phone Transfer running on port {port}", flush=True)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
