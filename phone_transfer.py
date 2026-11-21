@@ -722,7 +722,8 @@ def main():
                 if LAST_PING["seen"] and not busy and time.time() - LAST_PING["t"] > 150:
                     os._exit(0)
         threading.Thread(target=watchdog, daemon=True).start()
-    print(f"Phone Transfer running at {url}?t={TOKEN}" if "--no-window" in sys.argv else f"Phone Transfer running on port {port}", flush=True)
+    if sys.stdout:   # None under pythonw (Start Menu / hub launch): printing there would crash
+        print(f"Phone Transfer running at {url}?t={TOKEN}" if "--no-window" in sys.argv else f"Phone Transfer running on port {port}", flush=True)
     server.serve_forever()
 
 
