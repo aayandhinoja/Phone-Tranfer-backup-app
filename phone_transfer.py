@@ -559,6 +559,9 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/":
             with open(os.path.join(HERE, "ui.html"), "rb") as f:
                 return self.send(200, f.read().replace(b"__TOKEN__", TOKEN.encode()), "text/html; charset=utf-8")
+        if u.path == "/icon.png":   # the window's taskbar icon; no token needed, it's a public image
+            with open(os.path.join(HERE, "icon.png"), "rb") as f:
+                return self.send(200, f.read(), "image/png")
         if not self.authed(qs):
             return self.js({"error": "forbidden"}, 403)
         try:
