@@ -187,6 +187,39 @@ select { background: var(--field); color: var(--text); border: 1px solid var(--l
 .chip { height: 26px; padding: 0 10px; border-radius: 13px; border: 1px solid var(--line2); color: var(--dim); display: flex; align-items: center; gap: 6px; }
 .chip:hover { background: var(--hover); color: var(--text); }
 
+/* ---------- Breakdown storage */
+.bk { width: min(940px, calc(100vw - 32px)); height: min(660px, calc(100vh - 40px)); }
+.bk .bd { padding: 0; display: grid; grid-template-rows: auto auto 1fr; flex: 1; min-height: 0; overflow: hidden; }
+.bk .top { padding: 16px 22px 6px; }
+.bk .top h2 { margin: 0; }
+.bk .crumbs { margin: 4px 22px 12px; height: 28px; flex: none; }
+.bkmain { display: grid; grid-template-columns: 300px 1fr; min-height: 0; border-top: 1px solid var(--line); }
+.bkchart { padding: 16px 16px 12px; border-right: 1px solid var(--line); background: var(--bg); overflow: auto;
+           display: flex; flex-direction: column; align-items: center; gap: 12px; }
+.bkchart { overflow-x: hidden; }
+.bkchart svg { width: 100%; max-width: 268px; aspect-ratio: 1; flex: none; }
+.bkchart svg path { stroke: var(--bar); stroke-width: 2; transform-origin: 130px 130px; transition: opacity .12s, transform .12s; }
+.bkchart.has-hot svg path:not(.hot) { opacity: .38; }
+.bkchart svg path.hot { transform: scale(1.04); }
+.bkchart text { fill: var(--text); text-anchor: middle; pointer-events: none; }
+.bkstat { text-align: center; color: var(--dim); line-height: 1.5; user-select: text; }
+.bkstat .bad { color: var(--bad); }
+.bklist { overflow: auto; background: var(--bg); padding: 6px 8px; }
+.bkr { display: grid; grid-template-columns: 14px minmax(0, 1fr) auto 54px; column-gap: 10px; align-items: center; padding: 7px 10px;
+       border-radius: 6px; border: 1px solid transparent; }
+.bkr.go { cursor: pointer; }
+.bkr:hover, .bkr.hot { background: var(--hover); }
+.bkr.hot { border-color: var(--selb); }
+.bkr .sw { width: 14px; height: 14px; border-radius: 4px; }
+.bkr .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); font-size: 13px; }
+.bkr .sz { color: var(--text); text-align: right; font-variant-numeric: tabular-nums; }
+.bkr .pc { color: var(--faint); text-align: right; font-variant-numeric: tabular-nums; }
+.bkr .sub { grid-column: 2 / -1; display: flex; align-items: center; gap: 10px; margin-top: 4px; min-height: 26px; color: var(--faint); min-width: 0; }
+.bkr .sub > .muted { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.bkr .acts { margin-left: auto; display: flex; gap: 6px; flex: none; }
+.bkr .btn { height: 26px; min-width: 0; padding: 0 10px; font-size: 12px; max-width: 250px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 760px) { .bkmain { grid-template-columns: 1fr; overflow: auto; } .bkchart { border-right: 0; } }
+
 /* ---------- progress */
 .prog { width: 520px; }
 .bigpct { font-size: 30px; font-weight: 300; letter-spacing: -.5px; color: var(--text); margin: 2px 0 8px; }
@@ -709,7 +742,7 @@ function modal(html, cls = "") {
   s.innerHTML = `<div class="dlg ${cls}" role="dialog" aria-modal="true">${html}</div>`;
   document.body.appendChild(s);
   const close = () => s.remove();
-  s.addEventListener("mousedown", e => { if (e.target === s && !cls.includes("prog") && !cls.includes("copy")) close(); });
+  s.addEventListener("mousedown", e => { if (e.target === s && !cls.includes("prog") && !cls.includes("copy") && !cls.includes("bk")) close(); });
   s.tabIndex = -1; s.focus();
   return { el: $(".dlg", s), scrim: s, close };
 }
@@ -866,13 +899,20 @@ async function copyTo() {
 }
 
 const STEPS = [["scanning", "Scan"], ["copying", "Copy"], ["verifying", "Verify"], ["done", "Done"]];
-async function runBackup(src, dst, chunk) {
+// jobId: attach to a job the server already started (a split part) instead of starting one.
+// opts: { title, label, chain }. chain = close the dialog by itself when the job succeeds (so the next part can show).
+// Returns a Promise that resolves with the finished job (null if it never started) once the dialog is done with it.
+async function runBackup(src, dst, chunk, jobId, opts = {}) {
   const n = src.items.length;
-  const what = n === 1 ? src.items[0].name : `${n.toLocaleString()} items`;
-  const dstTitle = titleOf(dst.loc, dst.path);
+  const what = (n === 1 ? src.items[0].name : `${n.toLocaleString()} items`) + (opts.label ? ` (${opts.label})` : "");
+  const dstTitle = opts.title || titleOf(dst.loc, dst.path);
   let job;
-  try { job = await api("/api/backup", { src_loc: src.loc, paths: src.items.map(i => i.full), dst_loc: dst.loc, dst: dst.path, chunk_gb: chunk, dst_title: dstTitle }); }
-  catch (e) { return toast("Couldn't start the copy: " + e.message, true); }
+  if (jobId) job = { id: jobId };
+  else {
+    try { job = await api("/api/backup", { src_loc: src.loc, paths: src.items.map(i => i.full), dst_loc: dst.loc, dst: dst.path, chunk_gb: chunk, dst_title: dstTitle }); }
+    catch (e) { toast("Couldn't start the copy: " + e.message, true); return null; }
+  }
+  let settle; const finished = new Promise(r => settle = r);
   const m = modal(`<div class="bd"><h2>Copying ${esc(what)} to ${esc(dstTitle)}</h2>
       <div class="muted" id="bfrom">From ${esc(displayPath(src.loc, src.path))} &nbsp;→&nbsp; ${esc(displayPath(dst.loc, dst.path))}</div>
       <div class="stepline" id="bsteps"></div>
@@ -887,7 +927,7 @@ async function runBackup(src, dst, chunk) {
   const speeds = [];
   const tick = async () => {
     let j; try { j = await api(`/api/job?id=${job.id}`); } catch { return setTimeout(tick, 1000); }
-    if (j.error) return;
+    if (j.error) return settle(null);
     const phase = j.state.startsWith("verifying chunk") ? "copying" : j.state;
     const idx = STEPS.findIndex(s => s[0] === phase);
     $("#bsteps", m.el).innerHTML = STEPS.map(([k, l], i) => `<span class="${i < idx || j.state === "done" ? "ok" : i === idx ? "on" : ""}">${i < idx || j.state === "done" ? "✓ " : ""}${l}</span>`).join("<span>›</span>");
@@ -897,7 +937,7 @@ async function runBackup(src, dst, chunk) {
     const bar = $("#bbar", m.el);
     bar.classList.toggle("ind", j.state === "scanning" || j.state === "verifying");
     $("i", bar).style.width = (frac * 100).toFixed(1) + "%";
-    let pct = j.state === "scanning" ? "Scanning…" : j.state === "verifying" ? "Checking everything arrived…"
+    let pct = j.state === "measuring" && jobId ? "Waiting for the earlier part to finish…" : j.state === "scanning" ? "Scanning…" : j.state === "verifying" ? "Checking everything arrived…"
       : j.state === "verifying chunk" ? `Checking chunk ${j.chunk_i + 1}…` : `${Math.floor(frac * 100)}% complete`;
     $("#bpct", m.el).textContent = pct;
     $("#bchunks", m.el).innerHTML = j.chunk_n > 1 ? Array.from({ length: j.chunk_n }, (_, i) => `<span class="${i < j.chunk_i || j.state === "verifying" || j.state === "done" ? "d" : i === j.chunk_i ? "c" : ""}"></span>`).join("") : "";
@@ -937,15 +977,212 @@ async function runBackup(src, dst, chunk) {
       <button class="btn" id="bopen">Open ${esc(dstTitle)}</button><span style="flex:1"></span>
       ${ok ? "" : `<button class="btn go" id="bretry">${missN || j.state === "cancelled" ? "Copy missing files" : "Try again"}</button>`}
       <button class="btn${ok ? " go" : ""}" id="bnext">${ok ? "Copy something else" : "Close"}</button></div>`;
-    $("#bopen", m.el).onclick = () => { m.close(); dst.loc === "pc" ? api("/api/reveal", { path: dst.path }) : navigate(dst.loc, dst.path); };
-    $("#bnext", m.el).onclick = () => { m.close(); listEl.focus(); };
-    $("#bretry", m.el) && ($("#bretry", m.el).onclick = () => { m.close(); runBackup(src, dst, chunk); });
+    $("#bopen", m.el).onclick = () => { m.close(); settle(j); dst.loc === "pc" ? api("/api/reveal", { path: dst.path }) : navigate(dst.loc, dst.path); };
+    $("#bnext", m.el).onclick = () => { m.close(); settle(j); listEl.focus(); };
+    $("#bretry", m.el) && ($("#bretry", m.el).onclick = async () => {
+      if (!jobId) { m.close(); runBackup(src, dst, chunk).then(settle); return; }
+      // a split part: repeat exactly its own files, not the whole folder again
+      try { const r = await api("/api/rerun", { id: job.id }); m.close(); runBackup(src, dst, chunk, r.id, opts).then(settle); }
+      catch (e) { toast(e.message, true); }
+    });
     toast(ok ? `Copied and checked ${files.toLocaleString()} file${files === 1 ? "" : "s"} → ${dstTitle}` : j.state === "cancelled" ? "Copy stopped" : "Some files didn't copy", !ok);
+    if (opts.chain && ok) { m.close(); settle(j); } else if (!opts.chain) settle(j);   // chained + failed: settle when the dialog is dismissed
     void cancelled; void hidden;
   };
   tick();
+  return finished;
 }
 function fmtEta(s) { if (s < 60) return Math.ceil(s) + " seconds"; if (s < 3600) return Math.round(s / 60) + " minutes"; return (s / 3600).toFixed(1) + " hours"; }
+
+// ------------------------------------------------------------------ Breakdown storage  (what is using the space → pie chart → back it up)
+const BK_COLORS = ["#4cc2ff", "#ff9f5a", "#6ccb5f", "#e9617f", "#b08cf0", "#f2c94c", "#2ec4b6", "#ff7ab8", "#8aa4ff"];
+const BK_OTHER = "#7f8ea3", BK_FREE = "#4d4d4d", BK_SYS = "#9a7b5f", BK_PEND = "#3a3a3a", BK_GB = 1024 ** 3;
+const isDriveRoot = p => /^[A-Za-z]:\\?$/.test(p);
+const driveOf = p => S.status.drives.find(d => d.path.slice(0, 2).toLowerCase() === p.slice(0, 2).toLowerCase());
+const bkPct = f => f <= 0 ? "0%" : f < 0.001 ? "<0.1%" : f < 0.1 ? (f * 100).toFixed(1) + "%" : Math.round(f * 100) + "%";
+function bkArc(a0, a1, R = 120, r = 72, c = 130) {   // donut slice from angle a0 to a1 (radians, clockwise from 12 o'clock)
+  if (a1 - a0 > 2 * Math.PI - 1e-4) a1 = a0 + 2 * Math.PI - 1e-4;
+  const pt = (a, rad) => [(c + rad * Math.sin(a)).toFixed(2), (c - rad * Math.cos(a)).toFixed(2)];
+  const [x0, y0] = pt(a0, R), [x1, y1] = pt(a1, R), [x2, y2] = pt(a1, r), [x3, y3] = pt(a0, r), big = a1 - a0 > Math.PI ? 1 : 0;
+  return `M${x0} ${y0}A${R} ${R} 0 ${big} 1 ${x1} ${y1}L${x2} ${y2}A${r} ${r} 0 ${big} 0 ${x3} ${y3}Z`;
+}
+function bkModel(cur, data) {
+  const kids = data.kids || [], drv = isDriveRoot(cur) ? driveOf(cur) : null;
+  const sum = kids.reduce((a, k) => a + k.bytes, 0);
+  const rows = kids.map((k, i) => ({ ...k, key: i < 9 ? "k" + i : "other", color: i < 9 ? BK_COLORS[i] : BK_OTHER, kid: true }));
+  const slices = rows.slice(0, 9).map(r => ({ key: r.key, name: r.name, bytes: r.bytes, color: r.color }));
+  const rest = rows.slice(9);
+  if (rest.length) slices.push({ key: "other", name: "Other folders", bytes: rest.reduce((a, r) => a + r.bytes, 0), color: BK_OTHER });
+  if (drv) {
+    slices.push({ key: "free", name: "Free space", bytes: drv.free, color: BK_FREE });
+    rows.push({ key: "free", name: "Free space", bytes: drv.free, color: BK_FREE, note: `${human(drv.free)} free of ${human(drv.total)}` });
+    const unk = drv.total - drv.free - sum;   // until the scan ends this is simply "not measured yet"
+    if (unk > 0) {
+      const s = data.done ? { key: "sys", name: "Unreadable / system", bytes: unk, color: BK_SYS, note: "Windows system files, the page file, and folders Windows won't let this app read" }
+        : { key: "sys", name: "Still measuring…", bytes: unk, color: BK_PEND, note: "Not measured yet" };
+      slices.push(s); rows.push(s);
+    }
+  }
+  rows.sort((a, b) => b.bytes - a.bytes);
+  return { kids, drv, sum, rows, slices, denom: drv ? drv.total : sum };
+}
+function breakdown(startPath) {
+  const m = modal(`<div class="bd"><div class="top"><h2 id="bkt"></h2></div><div class="crumbs" id="bkc"></div>
+      <div class="bkmain"><div class="bkchart" id="bkchart"></div><div class="bklist" id="bklist"></div></div></div>
+    <div class="ft"><button class="btn" id="bkback">Back</button><span style="flex:1"></span><button class="btn go" id="bkclose">Close</button></div>`, "bk");
+  const cache = new Map();   // path → finished scan, so Back is instant
+  const stack = [];          // folders we drilled down through
+  let cur = null, id = null, timer = null, data = { kids: [] }, view = null, hot = null, sig = "", closed = false, seq = 0;
+
+  const stopScan = () => { seq++; clearTimeout(timer); if (id) { api("/api/breakdown_stop", { id }).catch(() => {}); id = null; } };
+  const close = () => { closed = true; stopScan(); clearInterval(refresh); removeEventListener("keydown", onKey); m.close(); };
+  const onKey = e => { if (e.key === "Escape" && [...document.querySelectorAll(".scrim")].pop() === m.scrim) close(); };
+  addEventListener("keydown", onKey);
+
+  async function start(p) {
+    stopScan(); cur = p; hot = null;
+    const hit = cache.get(p);
+    if (hit) { data = hit; return paint(true); }
+    data = { kids: [], scanned: 0, denied: 0, done: false }; paint(true);
+    const my = ++seq;
+    try {
+      const j = await api("/api/breakdown", { path: p });
+      if (my !== seq || closed) { api("/api/breakdown_stop", { id: j.id }).catch(() => {}); return; }
+      id = j.id;
+    } catch (e) { if (my === seq) { data = { ...data, done: true, error: e.message }; paint(); } return; }
+    const tick = async () => {
+      if (my !== seq || closed) return;
+      let j;
+      try { j = await api(`/api/breakdown?id=${id}`); }
+      catch (e) { if (my === seq) { data = { ...data, done: true, error: e.message }; paint(); } return; }
+      if (my !== seq) return;
+      if (j.error === "gone") { data = { ...data, done: true, error: "That scan was lost. Press Back and try again." }; id = null; return paint(); }
+      data = j; paint();
+      if (j.done) { if (!j.error) cache.set(p, j); id = null; return; }
+      timer = setTimeout(tick, 400);
+    };
+    tick();
+  }
+  const drill = p => { if (p && p !== cur) { stack.push(cur); start(p); } };
+  const goBack = () => { if (stack.length) start(stack.pop()); };
+
+  function plan(k) {   // where could this folder be backed up to right now?
+    if (!data.done) return { kind: "wait" };
+    const mine = k.path.slice(0, 2).toLowerCase();
+    const c = S.status.drives.filter(d => d.path.slice(0, 2).toLowerCase() !== mine).map(d => ({ d, room: d.free - BK_GB })).sort((a, b) => b.room - a.room);
+    if (c.length && c[0].room >= k.bytes) return { kind: "one", d: c[0].d };
+    if (k.dir && c.length > 1 && c[1].room > 0 && c[0].room + c[1].room >= k.bytes) return { kind: "split", a: c[0].d, b: c[1].d };
+    return { kind: "none" };
+  }
+  const srcOf = k => ({ loc: "pc", path: parentOf("pc", k.path).path, items: [{ name: k.name, dir: true, full: k.path }] });
+
+  async function backupOne(k, d) {
+    let dst;
+    try {   // use the drive's Backup folder; make it only if it isn't there
+      const j = await api(`/api/list?${qs({ loc: "pc", path: d.path })}`);
+      const ex = j.rows.find(r => r.dir && r.name.toLowerCase() === "backup");
+      dst = join("pc", d.path, ex ? ex.name : (await api("/api/mkdir", { loc: "pc", path: d.path, name: "Backup" })).name);
+    } catch (e) { return toast(`Couldn't prepare ${d.label}: ${e.message}`, true); }
+    runBackup(srcOf(k), { loc: "pc", path: dst }, 0, undefined, { title: d.label });
+  }
+  async function backupSplit(k, a, b) {
+    let r;
+    try { r = await api("/api/split_backup", { path: k.path, dsts: [a.path, b.path] }); }
+    catch (e) { return toast("Couldn't split it: " + e.message, true); }
+    const src = srcOf(k), n = r.parts.length;
+    for (let i = 0; i < n; i++)   // the server runs the parts one after the other; show each in turn
+      await runBackup(src, { loc: "pc", path: r.parts[i].dst }, 0, r.parts[i].id, { title: r.parts[i].title, label: n > 1 ? `part ${i + 1} of ${n}` : "", chain: true });
+  }
+  function act(a, row) {
+    if (!row) return;
+    if (a === "open") return api("/api/reveal", { path: row.path || cur }).catch(e => toast(e.message, true));
+    const p = plan(row);
+    if (a === "one" && p.kind === "one") return backupOne(row, p.d);
+    if (a === "split" && p.kind === "split") return backupSplit(row, p.a, p.b);
+    toast("The drives changed while you were looking. Check the button and try again.", true); paint(true);
+  }
+
+  function setHot(key) {
+    hot = key;
+    m.el.querySelectorAll("[data-key]").forEach(el => el.classList.toggle("hot", !!key && el.dataset.key === key));
+    $("#bkchart", m.el).classList.toggle("has-hot", !!key);
+    center();
+  }
+  function center() {
+    const t = $("#bkc1", m.el); if (!t || !view) return;
+    const s = hot && view.slices.find(x => x.key === hot);
+    const tot = view.slices.reduce((a, x) => a + x.bytes, 0);
+    let a, b;
+    if (s) { a = human(s.bytes); b = (s.name.length > 22 ? s.name.slice(0, 21) + "…" : s.name) + "  ·  " + bkPct(tot ? s.bytes / tot : 0); }
+    else if (view.drv) { a = human(view.drv.total - view.drv.free); b = "used of " + human(view.drv.total); }
+    else { a = human(view.sum); b = "in this folder"; }
+    t.textContent = a; $("#bkc2", m.el).textContent = b;
+  }
+
+  function paint(force) {
+    if (closed) return;
+    const v = bkModel(cur, data);
+    const key = [cur, data.done, data.scanned, data.denied, v.kids.length, v.sum, data.error || "", S.status.drives.map(d => d.path + d.free).join()].join("|");
+    if (!force && key === sig) return;
+    sig = key; view = v;
+    // header + breadcrumb
+    $("#bkt", m.el).textContent = titleOf("pc", cur);
+    const crumbs = crumbParts("pc", cur).slice(1), cb = $("#bkc", m.el); cb.innerHTML = "";
+    crumbs.forEach((c, i) => {
+      if (i) cb.insertAdjacentHTML("beforeend", `<span class="chev">›</span>`);
+      const last = i === crumbs.length - 1, b = document.createElement("button"); b.className = "seg"; b.textContent = c.label;
+      if (last) b.style.pointerEvents = "none"; else b.onclick = () => { const j = stack.lastIndexOf(c.path); if (j >= 0) stack.length = j; else stack.length = 0; start(c.path); };
+      cb.appendChild(b);
+    });
+    $("#bkback", m.el).disabled = !stack.length;
+    // chart
+    const tot = v.slices.reduce((a, x) => a + x.bytes, 0); let ang = 0;
+    const paths = tot > 0 ? v.slices.filter(s => s.bytes > 0).map(s => {
+      const a1 = ang + s.bytes / tot * 2 * Math.PI, d = bkArc(ang, a1); ang = a1;
+      return `<path d="${d}" fill="${s.color}" data-key="${s.key}"><title>${esc(s.name)}: ${human(s.bytes)}</title></path>`;
+    }).join("") : `<circle cx="130" cy="130" r="96" fill="none" stroke="var(--line2)" stroke-width="48"/>`;
+    const dirs = v.kids.filter(k => k.dir).length;
+    const stat = data.error ? `<div class="bad">${esc(data.error)}</div>`
+      : `<div>${data.done ? `Measured ${dirs.toLocaleString()} folder${dirs === 1 ? "" : "s"}.` : `Scanning… ${(data.scanned || 0).toLocaleString()} of ${dirs.toLocaleString()} folders`}</div>`
+      + (data.denied > 0 ? `<div class="muted">${data.denied.toLocaleString()} item${data.denied === 1 ? "" : "s"} couldn't be read (Windows protects them)</div>` : "");
+    $("#bkchart", m.el).innerHTML = `<svg viewBox="0 0 260 260" role="img" aria-label="Pie chart of what uses the space">${paths}
+      <text id="bkc1" x="130" y="128" font-size="22" font-weight="300"></text><text id="bkc2" x="130" y="150" font-size="12" style="fill:var(--faint)"></text></svg>
+      <div class="bkstat">${stat}</div>`;
+    // list
+    const fc = n => `${(n || 0).toLocaleString()} file${n === 1 ? "" : "s"}`;
+    const btns = (r, i) => {
+      if (!r.kid) return "";
+      let h = `<button class="btn" data-act="open" data-r="${i}" title="Show it in File Explorer">Open</button>`;
+      if (!r.dir) return h;   // "Files in this folder" can't be backed up as one folder
+      const p = plan(r);
+      if (p.kind === "wait") h += `<button class="btn" disabled>Measuring…</button>`;
+      else if (p.kind === "one") h += `<button class="btn" data-act="one" data-r="${i}" title="Copy it to ${esc(p.d.label)}\\Backup and check every file arrived">Back up to ${esc(p.d.label)}</button>`;
+      else if (p.kind === "split") h += `<button class="btn" data-act="split" data-r="${i}" title="No single drive has room, so this fills ${esc(p.a.label)} first and puts the rest on ${esc(p.b.label)}">Split across ${esc(p.a.label)} + ${esc(p.b.label)}</button>`;
+      else h += `<button class="btn" disabled title="Free up space on another drive first">No drive has room</button>`;
+      return h;
+    };
+    $("#bklist", m.el).innerHTML = (data.error && !v.rows.length ? `<div class="empty" style="position:static;margin:60px 20px"><b>Can't measure this</b>${esc(data.error)}</div>`
+      : data.done && !v.kids.length ? `<div class="empty" style="position:static;margin:60px 20px"><b>Nothing to show</b>This folder is empty or Windows won't let this app read it.</div>` : "")
+      + v.rows.map((r, i) => `<div class="bkr${r.kid && r.dir ? " go" : ""}" data-key="${r.key}" data-r="${i}">
+        <i class="sw" style="background:${r.color}"></i><div class="nm" title="${esc(r.name)}">${esc(r.name)}</div>
+        <div class="sz">${human(r.bytes)}</div><div class="pc">${bkPct(v.denom ? r.bytes / v.denom : 0)}</div>
+        <div class="sub"><span class="muted" title="${esc(r.note || "")}">${r.kid ? fc(r.files) : esc(r.note)}</span><span class="acts">${btns(r, i)}</span></div></div>`).join("");
+    center(); if (hot) setHot(hot);
+  }
+
+  const body = m.el;
+  body.addEventListener("click", e => {
+    const b = e.target.closest("[data-act]");
+    if (b) return act(b.dataset.act, view.rows[+b.dataset.r]);
+    const r = e.target.closest(".bkr.go"); if (r) drill(view.rows[+r.dataset.r].path);
+  });
+  body.addEventListener("mouseover", e => { const k = e.target.closest("[data-key]")?.dataset.key || null; if (k !== hot) setHot(k); });
+  body.addEventListener("mouseleave", () => hot && setHot(null));
+  $("#bkback", m.el).onclick = goBack; $("#bkclose", m.el).onclick = close;
+  m.scrim.addEventListener("mousedown", e => { if (e.target === m.scrim) close(); });
+  const refresh = setInterval(() => paint(), 1500);   // drives' free space changes while you look
+  start(startPath);
+}
 
 // ------------------------------------------------------------------ context menu
 function menu(x, y, items) {
@@ -963,7 +1200,16 @@ function menu(x, y, items) {
   setTimeout(() => addEventListener("mousedown", function off(e) { if (!m.contains(e.target)) { m.remove(); removeEventListener("mousedown", off); } }), 0);
 }
 listEl.addEventListener("contextmenu", e => {
-  e.preventDefault(); if (S.loc === "home") return;
+  e.preventDefault();
+  if (S.loc === "home") {   // a drive or folder card on This PC
+    const c = e.target.closest(".card"); if (!c || c.dataset.loc !== "pc") return;
+    c.click();   // selects it, exactly like a left-click
+    const h = S.homeSel, isDrive = S.status.drives.some(d => d.path === h.path);
+    return menu(e.clientX, e.clientY, [
+      { label: "Breakdown storage", run: () => breakdown(h.path) },
+      ...(isDrive ? ["-", { label: "Properties", key: "Alt+Enter", run: properties }] : []),
+    ]);
+  }
   const it = e.target.closest("[data-i]");
   if (it) { const name = S.visible[+it.dataset.i].name; if (!S.sel.has(name)) setSel([name], name); }
   else setSel([]);
@@ -972,11 +1218,15 @@ listEl.addEventListener("contextmenu", e => {
     { label: one && sel[0].dir ? "Open" : "Open", key: "Enter", run: () => openRow(sel[0]), disabled: !one },
     "-", { label: sel.length > 1 ? `Copy ${sel.length} items to…` : "Copy to…", run: copyTo },
     "-", { label: "Rename", key: "F2", run: () => inlineRename(sel[0].name), disabled: !one },
-    { label: "Delete", key: "Del", run: del }, "-", { label: "Properties", key: "Alt+Enter", run: properties },
+    { label: "Delete", key: "Del", run: del },
+    ...(isPC(S.loc) && one && sel[0].dir ? ["-", { label: "Breakdown storage", run: () => breakdown(join(S.loc, S.path, sel[0].name)) }] : []),
+    "-", { label: "Properties", key: "Alt+Enter", run: properties },
   ] : [
     { label: "View: Details", run: () => setView("details") }, { label: "View: Large icons", run: () => setView("icons") },
     "-", { label: "New folder", key: "Ctrl+Shift+N", run: newFolder, disabled: $("#newfolder").disabled },
-    { label: "Refresh", key: "F5", run: load }, "-", { label: "Properties", key: "Alt+Enter", run: properties },
+    { label: "Refresh", key: "F5", run: load },
+    ...(isPC(S.loc) ? ["-", { label: "Breakdown storage", run: () => breakdown(S.path) }] : []),
+    "-", { label: "Properties", key: "Alt+Enter", run: properties },
   ]);
 });
 

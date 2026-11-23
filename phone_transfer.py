@@ -218,6 +218,63 @@ def bytes_at(loc, path):
     except (IndexError, ValueError): return 0
 
 
+# ------------------------------------------------------------ storage breakdown (what's using a drive)
+BREAKDOWNS = {}
+KEEP_FREE = 1024 ** 3   # never fill a backup drive to the last byte
+REPARSE = 0x400   # junctions/symlinks: skipped, or Users\...\Application Data style links get counted twice
+
+
+def breakdown(path, st):
+    """Size of every folder directly inside path (PC only), filled into st live, biggest first at the end.
+    Folders Windows won't let us read are counted in st['denied'] rather than silently left out."""
+    loose = {"name": "Files in this folder", "path": path, "bytes": 0, "files": 0, "dir": False}
+    kids = []
+    try:
+        with os.scandir(path) as it:
+            for e in it:
+                try:
+                    s = e.stat(follow_symlinks=False)
+                    if s.st_file_attributes & REPARSE: continue
+                    if e.is_dir(follow_symlinks=False):
+                        kids.append({"name": e.name, "path": e.path, "bytes": 0, "files": 0, "dir": True})
+                    else:
+                        loose["bytes"] += s.st_size; loose["files"] += 1
+                except OSError:
+                    st["denied"] += 1
+    except OSError as e:
+        st["error"] = str(e); st["done"] = True; return
+    st["kids"] = kids + [loose]
+    for k in kids:
+        stack = [k["path"]]
+        while stack:
+            if st["stop"]: return
+            d = stack.pop()
+            try:
+                with os.scandir(d) as it:
+                    for e in it:
+                        try:
+                            s = e.stat(follow_symlinks=False)
+                            if s.st_file_attributes & REPARSE: continue
+                            if e.is_dir(follow_symlinks=False): stack.append(e.path)
+                            else: k["bytes"] += s.st_size; k["files"] += 1
+                        except OSError:
+                            st["denied"] += 1
+            except OSError:
+                st["denied"] += 1
+        st["scanned"] += 1
+    st["kids"] = sorted(st["kids"], key=lambda x: -x["bytes"])
+    st["done"] = True
+
+
+def split_by_space(sizes, room):
+    """Split {rel: size} into (first, rest): files in path order go to the first drive until it has no room."""
+    first, used = set(), 0
+    for r in sorted(sizes):
+        if used + sizes[r] > room: break
+        first.add(r); used += sizes[r]
+    return first, set(sizes) - first
+
+
 # ============================================================ copy / move / delete
 def unique_name(loc, folder, name):
     """'name (2).ext' like Explorer's Keep both."""
@@ -283,7 +340,7 @@ def prune_jobs():
 
 def public_job(j):
     return {k: (sorted(v) if isinstance(v, set) else v) for k, v in j.items()
-            if k not in ("proc", "procs", "items", "uploads", "paths")}
+            if k not in ("proc", "procs", "items", "uploads", "paths", "only")}
 
 
 # ------------------------------------------------------------ "Copy to..." with verify + chunks
@@ -393,6 +450,8 @@ def run_backup(job):
             name = pbase(src_loc, p)
             job["name"] = name
             src_map = file_map(src_loc, p)
+            if job.get("only") is not None:   # one half of a folder split across two drives
+                src_map = {r: sz for r, sz in src_map.items() if r in job["only"]}
             single = len(src_map) == 1 and not is_dir(src_loc, p)
             dst_root = dst if single else pjoin(dst_loc, dst, name)
             have = file_map(dst_loc, pjoin(dst_loc, dst, name))   # exact sizes, for files and folders
@@ -434,7 +493,7 @@ def run_backup(job):
                     except OSError: pass
             threading.Thread(target=watch, daemon=True).start()
             try:
-                whole = (not chunk and len(rels) == len(it["src_map"]) and not it["single"]
+                whole = (not chunk and job.get("only") is None and len(rels) == len(it["src_map"]) and not it["single"]
                          and not exists(dst_loc, it["dst_root"]))
                 if whole:   # nothing there yet: one adb call for the whole folder is fastest
                     code, out = run_procs(job, [ADB, "pull", "-a", it["path"], it["dst_root"]] if src_loc == "phone" and dst_loc == "pc"
@@ -580,6 +639,10 @@ class Handler(BaseHTTPRequestHandler):
             if u.path == "/api/props":
                 st = PROPS.get(g("id"))
                 return self.js({k: v for k, v in st.items() if k != "stop"} if st else {"error": "gone"})
+            if u.path == "/api/breakdown":
+                st = BREAKDOWNS.get(g("id"))
+                if not st: return self.js({"error": "gone"})
+                return self.js({k: v for k, v in st.items() if k != "stop"} | {"kids": sorted(st["kids"], key=lambda x: -x["bytes"])})
             if u.path == "/api/thumb":
                 p = thumbnail(g("loc"), g("path"), g("m"), int(g("s", "256")))
                 dim = open(p + ".dim").read() if os.path.exists(p + ".dim") else ""
@@ -615,6 +678,40 @@ class Handler(BaseHTTPRequestHandler):
                               dst=b["dst"], chunk_gb=b.get("chunk_gb", 0), dst_title=b.get("dst_title", ""))
                 threading.Thread(target=run_backup, args=(job,), daemon=True).start()
                 return self.js({"id": job["id"]})
+            if u.path == "/api/rerun":   # "Copy missing files" for a split half: same files, same drive
+                old = JOBS.get(b["id"])
+                if not old:
+                    return self.js({"error": "gone", "message": "That copy is too old to repeat. Start it again from Breakdown storage."}, 410)
+                job = new_job(**{k: old[k] for k in ("kind", "src_loc", "paths", "dst_loc", "dst", "chunk_gb", "dst_title", "only")})
+                threading.Thread(target=run_backup, args=(job,), daemon=True).start()
+                return self.js({"id": job["id"]})
+            if u.path == "/api/split_backup":
+                # Back up one PC folder across two drives: fill the first, put the rest on the second.
+                src, dsts = b["path"], b["dsts"]
+                sizes = file_map("pc", src)
+                room = shutil.disk_usage(dsts[0]).free - KEEP_FREE
+                first, rest = split_by_space(sizes, room)
+                if sum(sizes[r] for r in rest) > shutil.disk_usage(dsts[1]).free - KEEP_FREE:
+                    return self.js({"error": "space", "message": "Those two drives don't have room for it together any more."}, 409)
+                ids = []
+                for d, part in ((dsts[0], first), (dsts[1], rest)):
+                    if not part: continue
+                    dst = os.path.join(d, "Backup"); os.makedirs(dst, exist_ok=True)
+                    job = new_job(kind="backup", src_loc="pc", paths=[src], dst_loc="pc", dst=dst, chunk_gb=0,
+                                  dst_title=drive_label(d), only=part)
+                    ids.append({"id": job["id"], "dst": dst, "title": drive_label(d), "files": len(part),
+                                "bytes": sum(sizes[r] for r in part)})
+                # one after the other, so the source drive isn't read twice at once
+                threading.Thread(target=lambda: [run_backup(JOBS[i["id"]]) for i in ids], daemon=True).start()
+                return self.js({"parts": ids})
+            if u.path == "/api/breakdown":
+                bid = secrets.token_hex(6)
+                st = BREAKDOWNS[bid] = dict(path=b["path"], kids=[], scanned=0, denied=0, done=False, stop=False)
+                threading.Thread(target=breakdown, args=(b["path"], st), daemon=True).start()
+                return self.js({"id": bid})
+            if u.path == "/api/breakdown_stop":
+                if b.get("id") in BREAKDOWNS: BREAKDOWNS.pop(b["id"])["stop"] = True
+                return self.js({"ok": True})
             if u.path == "/api/cancel":
                 job = JOBS.get(b["id"])
                 if job:
