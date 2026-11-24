@@ -1029,7 +1029,7 @@ function bkModel(cur, data) {
 function breakdown(startPath) {
   const m = modal(`<div class="bd"><div class="top"><h2 id="bkt"></h2></div><div class="crumbs" id="bkc"></div>
       <div class="bkmain"><div class="bkchart" id="bkchart"></div><div class="bklist" id="bklist"></div></div></div>
-    <div class="ft"><button class="btn" id="bkback">Back</button><span style="flex:1"></span><button class="btn go" id="bkclose">Close</button></div>`, "bk");
+    <div class="ft"><button class="btn" id="bkback">Back</button><button class="btn" id="bkagain" title="Forget these sizes and measure this folder again, e.g. after deleting files">Scan again</button><span style="flex:1"></span><button class="btn go" id="bkclose">Close</button></div>`, "bk");
   const cache = new Map();   // path → finished scan, so Back is instant
   const stack = [];          // folders we drilled down through
   let cur = null, id = null, timer = null, data = { kids: [] }, view = null, hot = null, sig = "", closed = false, seq = 0;
@@ -1065,6 +1065,13 @@ function breakdown(startPath) {
   }
   const drill = p => { if (p && p !== cur) { stack.push(cur); start(p); } };
   const goBack = () => { if (stack.length) start(stack.pop()); };
+  const again = () => { cache.clear(); refreshStatus(); start(cur); };   // parent folders' sizes change too, so drop every cached scan
+  async function elevate() {
+    if (!await confirmDlg("Restart as administrator?", "Phone Transfer will close and reopen with administrator rights, so it can read more folders. Windows will ask for permission first. When it reopens, open Breakdown storage again.", "Restart")) return;
+    try { await api("/api/elevate", {}); }
+    catch (e) { return toast(e.message, true); }
+    toast("Reopening as administrator…");
+  }
 
   function plan(k) {   // where could this folder be backed up to right now?
     if (!data.done) return { kind: "wait" };
@@ -1122,7 +1129,7 @@ function breakdown(startPath) {
   function paint(force) {
     if (closed) return;
     const v = bkModel(cur, data);
-    const key = [cur, data.done, data.scanned, data.denied, v.kids.length, v.sum, data.error || "", S.status.drives.map(d => d.path + d.free).join()].join("|");
+    const key = [cur, data.done, data.scanned, data.denied, v.kids.length, v.sum, data.error || "", !!S.status.admin, S.status.drives.map(d => d.path + d.free).join()].join("|");
     if (!force && key === sig) return;
     sig = key; view = v;
     // header + breadcrumb
@@ -1135,6 +1142,7 @@ function breakdown(startPath) {
       cb.appendChild(b);
     });
     $("#bkback", m.el).disabled = !stack.length;
+    $("#bkagain", m.el).disabled = !data.done;
     // chart
     const tot = v.slices.reduce((a, x) => a + x.bytes, 0); let ang = 0;
     const paths = tot > 0 ? v.slices.filter(s => s.bytes > 0).map(s => {
@@ -1144,7 +1152,9 @@ function breakdown(startPath) {
     const dirs = v.kids.filter(k => k.dir).length;
     const stat = data.error ? `<div class="bad">${esc(data.error)}</div>`
       : `<div>${data.done ? `Measured ${dirs.toLocaleString()} folder${dirs === 1 ? "" : "s"}.` : `Scanning… ${(data.scanned || 0).toLocaleString()} of ${dirs.toLocaleString()} folders`}</div>`
-      + (data.denied > 0 ? `<div class="muted">${data.denied.toLocaleString()} item${data.denied === 1 ? "" : "s"} couldn't be read (Windows protects them)</div>` : "");
+      + (data.denied > 0 ? (S.status.admin
+        ? `<div class="muted">${data.denied.toLocaleString()} item${data.denied === 1 ? "" : "s"} couldn't be read. Even as administrator, Windows keeps a few system folders private (for example System Volume Information).</div>`
+        : `<div class="muted">${data.denied.toLocaleString()} item${data.denied === 1 ? "" : "s"} couldn't be read (Windows protects them) <button class="btn" id="bkelev" title="Windows will ask for your permission, then Phone Transfer reopens with administrator rights so it can read more folders">Restart as administrator</button></div>`) : "");
     $("#bkchart", m.el).innerHTML = `<svg viewBox="0 0 260 260" role="img" aria-label="Pie chart of what uses the space">${paths}
       <text id="bkc1" x="130" y="128" font-size="22" font-weight="300"></text><text id="bkc2" x="130" y="150" font-size="12" style="fill:var(--faint)"></text></svg>
       <div class="bkstat">${stat}</div>`;
@@ -1172,13 +1182,14 @@ function breakdown(startPath) {
 
   const body = m.el;
   body.addEventListener("click", e => {
+    if (e.target.closest("#bkelev")) return elevate();
     const b = e.target.closest("[data-act]");
     if (b) return act(b.dataset.act, view.rows[+b.dataset.r]);
     const r = e.target.closest(".bkr.go"); if (r) drill(view.rows[+r.dataset.r].path);
   });
   body.addEventListener("mouseover", e => { const k = e.target.closest("[data-key]")?.dataset.key || null; if (k !== hot) setHot(k); });
   body.addEventListener("mouseleave", () => hot && setHot(null));
-  $("#bkback", m.el).onclick = goBack; $("#bkclose", m.el).onclick = close;
+  $("#bkback", m.el).onclick = goBack; $("#bkagain", m.el).onclick = again; $("#bkclose", m.el).onclick = close;
   m.scrim.addEventListener("mousedown", e => { if (e.target === m.scrim) close(); });
   const refresh = setInterval(() => paint(), 1500);   // drives' free space changes while you look
   start(startPath);
@@ -1279,6 +1290,7 @@ async function refreshStatus() {
     const pill = $("#pill"), p = st.phone;
     pill.className = "pill " + (p.state === "ok" ? "ok" : p.state === "unauthorized" ? "warn" : "");
     $("#pilltext").textContent = p.state === "ok" ? `${p.name} connected` : p.state === "unauthorized" ? "Tap Allow on your phone" : "Phone not connected";
+    if (st.admin) $("#pilltext").textContent += " (Administrator)";
     if (was !== p.state) {
       if (p.state !== "ok") [...treeKids.keys()].filter(k => k.startsWith("phone|")).forEach(k => treeKids.delete(k));
       renderTree(); if (S.loc === "home" || S.loc === "phone") load(); renderCrumbs();

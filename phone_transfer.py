@@ -627,7 +627,8 @@ class Handler(BaseHTTPRequestHandler):
             if u.path == "/api/ping":
                 LAST_PING.update(t=time.time(), seen=True); return self.js({"ok": True})
             if u.path == "/api/status":
-                return self.js({"phone": phone_status(), "drives": drives(), "folders": known_folders()})
+                return self.js({"phone": phone_status(), "drives": drives(), "folders": known_folders(),
+                                "admin": bool(ctypes.windll.shell32.IsUserAnAdmin())})
             if u.path == "/api/list":
                 loc, path = g("loc"), g("path")
                 if loc == "phone" and phone_status()["state"] != "ok":
@@ -709,6 +710,17 @@ class Handler(BaseHTTPRequestHandler):
                 st = BREAKDOWNS[bid] = dict(path=b["path"], kids=[], scanned=0, denied=0, done=False, stop=False)
                 threading.Thread(target=breakdown, args=(b["path"], st), daemon=True).start()
                 return self.js({"id": bid})
+            if u.path == "/api/elevate":   # relaunch this app with admin rights so Breakdown can read protected folders
+                if any(not j["finished_at"] for j in list(JOBS.values())):
+                    return self.js({"error": "busy", "message": "A copy is still running. Wait for it to finish, then try again."}, 409)
+                shell32 = ctypes.windll.shell32
+                shell32.ShellExecuteW.restype = ctypes.c_void_p   # an HINSTANCE; <= 32 means failure
+                r = shell32.ShellExecuteW(None, "runas", sys.executable, subprocess.list2cmdline([os.path.abspath(sys.argv[0])] + sys.argv[1:]), HERE, 1) or 0
+                if r <= 32:
+                    return self.js({"error": "elevate", "message": f"Phone Transfer wasn't restarted (Windows said no, or it failed; code {r})."}, 500)
+                # the elevated copy is starting with its own window; step aside once this reply is out
+                threading.Timer(1.5, lambda: os._exit(0)).start()
+                return self.js({"ok": True})
             if u.path == "/api/breakdown_stop":
                 if b.get("id") in BREAKDOWNS: BREAKDOWNS.pop(b["id"])["stop"] = True
                 return self.js({"ok": True})
