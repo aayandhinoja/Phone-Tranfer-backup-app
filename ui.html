@@ -899,7 +899,7 @@ async function copyTo() {
   };
 }
 
-const STEPS = [["scanning", "Scan"], ["copying", "Copy"], ["verifying", "Verify"], ["done", "Done"]];
+const STEPS = [["scanning", "Scan"], ["copying", "Copy"], ["verifying", "Verify"], ["checking contents", "Check contents"], ["done", "Done"]];
 // jobId: attach to a job the server already started (a split part) instead of starting one.
 // opts: { title, label, chain }. chain = close the dialog by itself when the job succeeds (so the next part can show).
 // Returns a Promise that resolves with the finished job (null if it never started) once the dialog is done with it.
@@ -930,21 +930,29 @@ async function runBackup(src, dst, chunk, jobId, opts = {}) {
     let j; try { j = await api(`/api/job?id=${job.id}`); } catch { return setTimeout(tick, 1000); }
     if (j.error) return settle(null);
     const phase = j.state.startsWith("verifying chunk") ? "copying" : j.state;
-    const idx = STEPS.findIndex(s => s[0] === phase);
-    $("#bsteps", m.el).innerHTML = STEPS.map(([k, l], i) => `<span class="${i < idx || j.state === "done" ? "ok" : i === idx ? "on" : ""}">${i < idx || j.state === "done" ? "✓ " : ""}${l}</span>`).join("<span>›</span>");
-    const doneB = j.done + j.cur, total = j.total || 0, frac = total ? Math.min(1, doneB / total) : 0;
-    const el = Math.max(0.5, Date.now() / 1000 - j.t0); const sp = doneB / el; speeds.push(sp);
+    const steps = STEPS.filter(s => s[0] !== "checking contents" || j.check !== false);
+    const idx = steps.findIndex(s => s[0] === phase);
+    $("#bsteps", m.el).innerHTML = steps.map(([k, l], i) => `<span class="${i < idx || j.state === "done" ? "ok" : i === idx ? "on" : ""}">${i < idx || j.state === "done" ? "✓ " : ""}${l}</span>`).join("<span>›</span>");
+    const hashing = j.state === "checking contents";
+    const doneB = hashing ? j.hashed : j.done + j.cur, total = hashing ? j.hash_total : j.total || 0, frac = total ? Math.min(1, doneB / total) : 0;
+    const el = Math.max(0.5, Date.now() / 1000 - (hashing ? j.t_hash : j.t0)); const sp = doneB / el; speeds.push(sp);
     const eta = sp > 0 && total ? (total - doneB) / sp : 0;
     const bar = $("#bbar", m.el);
     bar.classList.toggle("ind", j.state === "scanning" || j.state === "verifying");
     $("i", bar).style.width = (frac * 100).toFixed(1) + "%";
     let pct = j.state === "measuring" && jobId ? "Waiting for the earlier part to finish…" : j.state === "scanning" ? "Scanning…" : j.state === "verifying" ? "Checking everything arrived…"
+      : hashing ? `Checking contents… ${Math.floor(frac * 100)}%`
       : j.state === "verifying chunk" ? `Checking chunk ${j.chunk_i + 1}…` : `${Math.floor(frac * 100)}% complete`;
     $("#bpct", m.el).textContent = pct;
-    $("#bchunks", m.el).innerHTML = j.chunk_n > 1 ? Array.from({ length: j.chunk_n }, (_, i) => `<span class="${i < j.chunk_i || j.state === "verifying" || j.state === "done" ? "d" : i === j.chunk_i ? "c" : ""}"></span>`).join("") : "";
+    $("#bchunks", m.el).innerHTML = j.chunk_n > 1 ? Array.from({ length: j.chunk_n }, (_, i) => `<span class="${i < j.chunk_i || j.state === "verifying" || hashing || j.state === "done" ? "d" : i === j.chunk_i ? "c" : ""}"></span>`).join("") : "";
     const rows = [];
     if (j.state === "scanning") rows.push(["Looking at", esc(j.name || "…")]);
-    else {
+    else if (hashing) {
+      rows.push(["Checked", `${human(doneB)} of ${human(total)}`]);
+      rows.push(["Method", "Reading both copies and comparing every byte (" + (j.hash_algo === "md5" ? "MD5" : "SHA-256") + ")"]);
+      if (j.note) rows.push(["Now", esc(j.note)]);
+      else { if (sp > 0) rows.push(["Speed", human(sp) + "/s"]); if (eta > 2) rows.push(["Time left", fmtEta(eta)]); }
+    } else {
       if (j.chunk_n > 1) rows.push(["Chunk", `${Math.min(j.chunk_i + 1, j.chunk_n)} of ${j.chunk_n}${chunk ? ` (${chunk} GB each)` : ""}`]);
       rows.push(["Copied", `${human(doneB)} of ${human(total)}`]);
       if (j.files_done || j.chunk_n > 1) rows.push(["Files", `${(j.files_done || 0).toLocaleString()} of ${(j.files_total || 0).toLocaleString()}`]);
@@ -963,17 +971,21 @@ async function runBackup(src, dst, chunk, jobId, opts = {}) {
     const files = res.reduce((a, r) => a + r.files, 0), bytes = res.reduce((a, r) => a + r.bytes, 0);
     const skipped = res.reduce((a, r) => a + r.skipped, 0);
     const missing = res.flatMap(r => r.missing.map(x => r.name + "/" + x)), wrong = res.flatMap(r => r.wrong.map(x => r.name + "/" + x));
-    const missN = res.reduce((a, r) => a + r.missing_n + r.wrong_n, 0);
+    const corrupt = res.flatMap(r => (r.corrupt || []).map(x => r.name + "/" + x));
+    const corrN = res.reduce((a, r) => a + (r.corrupt_n || 0), 0), fixedN = res.reduce((a, r) => a + (r.fixed_n || 0), 0);
+    const byteChecked = res.length && res.every(r => r.checked);
+    const missN = res.reduce((a, r) => a + r.missing_n + r.wrong_n + (r.corrupt_n || 0), 0);
     let body;
     if (ok) body = `<div class="result"><div class="badge ok">✓</div><div><h2 style="margin:0 0 6px">Copied and checked</h2>
-        <div>All <b>${files.toLocaleString()} file${files === 1 ? "" : "s"}</b> (${human(bytes)}) are in <b>${esc(displayPath(dst.loc, dst.path))}</b>, each the same size as on the source.</div>
-        ${skipped ? `<div class="muted" style="margin-top:6px">${skipped.toLocaleString()} were already there from before, so they were left as they were.</div>` : ""}
+        <div>${byteChecked ? `<b>${files.toLocaleString()} file${files === 1 ? "" : "s"} copied and checked byte-for-byte</b>` : `All <b>${files.toLocaleString()} file${files === 1 ? "" : "s"}</b>`} (${human(bytes)}) are in<b>${esc(displayPath(dst.loc, dst.path))}</b>${byteChecked ? ", each with the same content as on the source." : ", each the same size as on the source."}</div>
+        ${fixedN ? `<div class="muted" style="margin-top:6px">${fixedN.toLocaleString()} changed on the way and ${fixedN === 1 ? "was" : "were"} copied again; ${fixedN === 1 ? "it matches" : "they match"} now.</div>` : ""}
+        ${skipped ? `<div class="muted" style="margin-top:6px">${skipped.toLocaleString()} were already there from before${byteChecked ? ", and were checked too" : ", so they were left as they were"}.</div>` : ""}
         ${j.errors?.length ? `<div class="muted" style="margin-top:6px">${esc(j.errors[0])}</div>` : ""}</div></div>`;
     else if (j.state === "cancelled") body = `<div class="result"><div class="badge bad">■</div><div><h2 style="margin:0 0 6px">Copy stopped</h2>
         <div>${human(j.done)} of ${human(j.total)} was copied. Run the same copy again to carry on: files that are already there are skipped.</div></div></div>`;
     else body = `<div class="result"><div class="badge bad">!</div><div><h2 style="margin:0 0 6px">${missN ? `${missN.toLocaleString()} file${missN === 1 ? " didn't" : "s didn't"} copy` : "The copy didn't finish"}</h2>
-        <div>${missN ? "These aren't at the destination, or their size doesn't match. Press <b>Copy missing files</b> to try them again." : esc((j.errors || [])[0] || "Something went wrong.")}</div>
-        ${missing.length || wrong.length ? `<div class="miss">${[...missing.map(x => "missing  " + x), ...wrong.map(x => "size off " + x)].map(esc).join("\n")}</div>` : ""}</div></div>`;
+        <div>${missN ? `These aren't at the destination, or their size or contents don't match.${corrN ? " Files marked <b>changed</b> were copied again but still differ from the source, so the drive or cable may be unreliable." : ""} Press <b>Copy missing files</b> to try them again.` : esc((j.errors || [])[0] || "Something went wrong.")}</div>
+        ${missing.length || wrong.length || corrupt.length ? `<div class="miss">${[...missing.map(x => "missing  " + x), ...wrong.map(x => "size off " + x), ...corrupt.map(x => "changed  " + x)].map(esc).join("\n")}</div>` : ""}</div></div>`;
     m.el.innerHTML = `<div class="bd">${body}</div><div class="ft">
       <button class="btn" id="bopen">Open ${esc(dstTitle)}</button><span style="flex:1"></span>
       ${ok ? "" : `<button class="btn go" id="bretry">${missN || j.state === "cancelled" ? "Copy missing files" : "Try again"}</button>`}
@@ -986,7 +998,7 @@ async function runBackup(src, dst, chunk, jobId, opts = {}) {
       try { const r = await api("/api/rerun", { id: job.id }); m.close(); runBackup(src, dst, chunk, r.id, opts).then(settle); }
       catch (e) { toast(e.message, true); }
     });
-    toast(ok ? `Copied and checked ${files.toLocaleString()} file${files === 1 ? "" : "s"} → ${dstTitle}` : j.state === "cancelled" ? "Copy stopped" : "Some files didn't copy", !ok);
+    toast(ok ? `Copied and checked ${files.toLocaleString()} file${files === 1 ? "" : "s"}${byteChecked ? " byte-for-byte" : ""} → ${dstTitle}` : j.state === "cancelled" ? "Copy stopped" : "Some files didn't copy", !ok);
     if (opts.chain && ok) { m.close(); settle(j); } else if (!opts.chain) settle(j);   // chained + failed: settle when the dialog is dismissed
     void cancelled; void hidden;
   };

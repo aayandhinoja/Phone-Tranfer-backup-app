@@ -433,12 +433,79 @@ def copy_files(job, src_loc, src_root, dst_loc, dst_root, rels, src_is_file):
         list(ex.map(do, batches))
 
 
+_hash_lock = threading.Lock()
+
+
+def phone_hash_algo():
+    """sha256 if the phone has sha256sum, else md5; the PC side then hashes with the same algorithm."""
+    for algo in ("sha256", "md5"):
+        code, out = sh(f"command -v {algo}sum")
+        if out.strip().startswith("/"):
+            return algo
+    raise OSError("The phone has neither sha256sum nor md5sum, so file contents can't be checked.")
+
+
+def hash_files(job, loc, items, algo):
+    """{path: hex digest, or None if it couldn't be read} for [(path, size)]; counts bytes into job['hashed']."""
+    out = {}
+    if loc == "pc":
+        for p, _ in items:
+            h = hashlib.new(algo)
+            try:
+                with open(p, "rb") as f:
+                    while True:
+                        if job["cancel"]: raise InterruptedError("Cancelled")
+                        b = f.read(1 << 20)
+                        if not b: break
+                        h.update(b)
+                        with _hash_lock: job["hashed"] += len(b)
+                out[p] = h.hexdigest()
+            except OSError:
+                out[p] = None
+        return out
+    hexlen = hashlib.new(algo).digest_size * 2
+    i = 0
+    while i < len(items):
+        batch, length = [], 0
+        while i < len(items) and len(batch) < 100 and length < 12000:
+            batch.append(items[i]); length += len(items[i][0]) + 3; i += 1
+        if job["cancel"]: raise InterruptedError("Cancelled")
+        code, o = run_procs(job, [ADB, "shell", f"{algo}sum " + " ".join(q(p) for p, _ in batch)])
+        want = {p for p, _ in batch}
+        for line in o.splitlines():
+            h, _, name = line.rstrip("\r").partition("  ")
+            if len(h) == hexlen and name in want: out[name] = h
+        with _hash_lock: job["hashed"] += sum(sz for _, sz in batch)
+    return out
+
+
+def content_mismatches(job, it, rels, algo):
+    """The files in rels whose content at the destination differs from the source (unreadable counts as differing)."""
+    src_loc, dst_loc = job["src_loc"], job["dst_loc"]
+    def at(loc, root, r):
+        return pjoin(loc, root, r.replace("/", "\\") if loc == "pc" else r)
+    src_p = {r: it["path"] if it["single"] else at(src_loc, it["path"], r) for r in rels}
+    dst_p = {r: pjoin(dst_loc, job["dst"], it["name"]) if it["single"] else at(dst_loc, it["dst_root"], r) for r in rels}
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=2) as ex:   # read both sides at once
+        fs = ex.submit(hash_files, job, src_loc, [(src_p[r], it["src_map"][r]) for r in rels], algo)
+        fd = ex.submit(hash_files, job, dst_loc, [(dst_p[r], it["src_map"][r]) for r in rels], algo)
+        hs, hd = fs.result(), fd.result()
+    return [r for r in rels if hs.get(src_p[r]) is None or hs.get(src_p[r]) != hd.get(dst_p[r])]
+
+
 def run_backup(job):
-    """Scan -> copy (whole or in chunks) -> verify, for each selected file/folder."""
+    """Scan -> copy (whole or in chunks) -> verify sizes -> check contents, for each selected file/folder."""
     src_loc, dst_loc, dst = job["src_loc"], job["dst_loc"], job["dst"]
     chunk = int(float(job.get("chunk_gb") or 0) * 1024 ** 3)
-    job.update(procs=set(), log=[], files_done=0, results=[], chunk_i=0, chunk_n=0, files_total=0)
+    check = job.get("check", True)
+    job.update(procs=set(), log=[], files_done=0, results=[], chunk_i=0, chunk_n=0, files_total=0,
+               hashed=0, hash_total=0, hash_algo="", note="", t_hash=0)
     try:
+        algo = "sha256"
+        if check and "phone" in (src_loc, dst_loc):
+            algo = phone_hash_algo()
+        job["hash_algo"] = algo
         plan = []
         job["state"] = "scanning"
         if src_loc == dst_loc:
@@ -520,6 +587,7 @@ def run_backup(job):
                 job["state"] = "copying"
         # final verification: every source file must be at the destination with the same size
         job["state"] = "verifying"
+        checks = []
         for it in plan:
             target = pjoin(dst_loc, dst, it["name"])
             got = file_map(dst_loc, target)
@@ -527,10 +595,32 @@ def run_backup(job):
                 got = {it["name"]: next(iter(got.values()), None)} if got else {}
             missing = [r for r in it["src_map"] if r not in got]
             wrong = [r for r in it["src_map"] if r in got and got[r] != it["src_map"][r]]
-            job["results"].append(dict(name=it["name"], target=target, files=len(it["src_map"]),
-                                       bytes=sum(it["src_map"].values()), skipped=it["skipped"],
-                                       missing=missing[:50], missing_n=len(missing),
-                                       wrong=wrong[:50], wrong_n=len(wrong), ok=not missing and not wrong))
+            res = dict(name=it["name"], target=target, files=len(it["src_map"]),
+                       bytes=sum(it["src_map"].values()), skipped=it["skipped"],
+                       missing=missing[:50], missing_n=len(missing),
+                       wrong=wrong[:50], wrong_n=len(wrong), checked=False,
+                       corrupt=[], corrupt_n=0, fixed_n=0, ok=not missing and not wrong)
+            job["results"].append(res)
+            if check:   # only files that are there at the right size can be compared by content
+                checks.append((it, res, [r for r in it["src_map"] if got.get(r) == it["src_map"][r]]))
+        if check:
+            job["hash_total"] = sum(2 * it["src_map"][r] for it, _, rels in checks for r in rels)
+            job.update(state="checking contents", t_hash=time.time())
+            for it, res, rels in checks:
+                bad = content_mismatches(job, it, rels, algo)
+                fixed = 0
+                if bad:   # changed in transit (or an old same-size file that differs): copy again once, then re-check
+                    job["note"] = f"Copying {len(bad):,} changed file{'s' if len(bad) != 1 else ''} again…"
+                    files_done = job["files_done"]
+                    copy_files(job, src_loc, it["path"], dst_loc, it["dst_root"], bad, it["single"])
+                    job["files_done"] = files_done
+                    job["note"] = ""
+                    job["hash_total"] += sum(2 * it["src_map"][r] for r in bad)
+                    still = content_mismatches(job, it, bad, algo)
+                    fixed = len(bad) - len(still)
+                    bad = still
+                res.update(checked=True, corrupt=bad[:50], corrupt_n=len(bad), fixed_n=fixed,
+                           ok=res["ok"] and not bad)
         job["state"] = "done"
     except InterruptedError:
         for p in list(job["procs"]):
@@ -676,14 +766,15 @@ class Handler(BaseHTTPRequestHandler):
             b = self.body()
             if u.path == "/api/backup":
                 job = new_job(kind="backup", src_loc=b["src_loc"], paths=b["paths"], dst_loc=b["dst_loc"],
-                              dst=b["dst"], chunk_gb=b.get("chunk_gb", 0), dst_title=b.get("dst_title", ""))
+                              dst=b["dst"], chunk_gb=b.get("chunk_gb", 0), dst_title=b.get("dst_title", ""),
+                              check=b.get("check", True))
                 threading.Thread(target=run_backup, args=(job,), daemon=True).start()
                 return self.js({"id": job["id"]})
             if u.path == "/api/rerun":   # "Copy missing files" for a split half: same files, same drive
                 old = JOBS.get(b["id"])
                 if not old:
                     return self.js({"error": "gone", "message": "That copy is too old to repeat. Start it again from Breakdown storage."}, 410)
-                job = new_job(**{k: old[k] for k in ("kind", "src_loc", "paths", "dst_loc", "dst", "chunk_gb", "dst_title", "only")})
+                job = new_job(**{k: old[k] for k in ("kind", "src_loc", "paths", "dst_loc", "dst", "chunk_gb", "dst_title", "only", "check")})
                 threading.Thread(target=run_backup, args=(job,), daemon=True).start()
                 return self.js({"id": job["id"]})
             if u.path == "/api/split_backup":
@@ -699,7 +790,7 @@ class Handler(BaseHTTPRequestHandler):
                     if not part: continue
                     dst = os.path.join(d, "Backup"); os.makedirs(dst, exist_ok=True)
                     job = new_job(kind="backup", src_loc="pc", paths=[src], dst_loc="pc", dst=dst, chunk_gb=0,
-                                  dst_title=drive_label(d), only=part)
+                                  dst_title=drive_label(d), only=part, check=True)
                     ids.append({"id": job["id"], "dst": dst, "title": drive_label(d), "files": len(part),
                                 "bytes": sum(sizes[r] for r in part)})
                 # one after the other, so the source drive isn't read twice at once
