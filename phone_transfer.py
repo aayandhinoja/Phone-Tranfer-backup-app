@@ -10,6 +10,8 @@ from ctypes import wintypes
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+import history
+
 from PIL import Image, ImageOps
 
 try:  # physical pixels, so screen coordinates from the page line up with WindowFromPoint
@@ -31,6 +33,7 @@ AGENT_TOKEN = secrets.token_urlsafe(16)   # what agent_cli.py gets: only the end
 STATE_FILE = os.environ.get("PHONE_TRANSFER_STATE") or os.path.join(
     os.environ.get("LOCALAPPDATA") or tempfile.gettempdir(), "PhoneTransfer", "agent.json")
 IMAGE_EXT = {"jpg", "jpeg", "png", "gif", "webp", "bmp", "tif", "tiff", "ico"}
+HIST_DIR = os.path.join(os.path.dirname(STATE_FILE), "history")   # the receipts: see history.py
 os.makedirs(CACHE, exist_ok=True)
 
 
@@ -344,7 +347,7 @@ def prune_jobs():
 
 def public_job(j):
     return {k: (sorted(v) if isinstance(v, set) else v) for k, v in j.items()
-            if k not in ("proc", "procs", "items", "uploads", "paths", "only")}
+            if k not in ("proc", "procs", "items", "uploads", "paths", "only", "hist")}
 
 
 def job_summary(j):
@@ -361,14 +364,14 @@ def job_summary(j):
                 errors=(j["errors"] + j.get("log", []))[-3:], kept=j.get("kept", 0),
                 bad=sum(r["missing_n"] + r["wrong_n"] + r["corrupt_n"] for r in res),
                 renamed=sum(r.get("renamed_n", 0) for r in res), chunks=j.get("chunk_sizes", []), chunk_i=j.get("chunk_i", 0),
-                sides=[dict(done=j["hashed_" + x], total=j["hash_total"] / 2,
-                            speed=j["hashed_" + x] / j["busy_" + x] if j["busy_" + x] else 0) for x in ("src", "dst")] if hashing else [],
+                sides=[dict(side=x, done=j["hashed_" + x], total=j.get("hash_total_" + x, j["hash_total"] / 2),
+                            speed=j["hashed_" + x] / j["busy_" + x] if j["busy_" + x] else 0) for x in ("src", "dst") if j.get("hash_total_" + x, j["hash_total"] / 2)] if hashing else [],
                 finished=bool(j["finished_at"]))
 
 
 # ------------------------------------------------------------ agent mode (agent_cli.py drives the window)
-AGENT_GET = {"/api/job", "/api/status", "/api/list", "/api/breakdown", "/api/agent/state", "/api/agent/inbox", "/api/agent/du"}
-AGENT_POST = {"/api/agent/do", "/api/breakdown", "/api/breakdown_stop"}   # nothing that deletes, moves, renames or opens
+AGENT_GET = {"/api/history/runs", "/api/history/run", "/api/history/find", "/api/job", "/api/status", "/api/list", "/api/breakdown", "/api/agent/state", "/api/agent/inbox", "/api/agent/du"}
+AGENT_POST = {"/api/history/verify", "/api/history/record_deletion", "/api/history/import", "/api/agent/do", "/api/breakdown", "/api/breakdown_stop"}   # nothing that deletes, moves, renames or opens
 AG = threading.Condition()
 LOG = []   # activity feed: {seq, t, who: assistant|you|app, kind, text}
 AGENT = dict(seq=0, read=0, view=None, window_t=0.0, paused=False, cmds={})
@@ -505,32 +508,42 @@ def clear_state():
 
 
 # ------------------------------------------------------------ "Copy to..." with verify + chunks
-def file_map(loc, root):
-    """{relative/path: size} for every file under root (or {name: size} if root is a file)."""
+def file_map(loc, root, mtimes=None):
+    """{relative/path: size} for every file under root (or {name: size} if root is a file).
+    If a dict is passed as mtimes it is filled with {relative/path: modification time}."""
     out = {}
     if loc == "pc":
         if os.path.isfile(root):
-            return {os.path.basename(root): os.path.getsize(root)}
+            st = os.stat(root)
+            if mtimes is not None: mtimes[os.path.basename(root)] = int(st.st_mtime)
+            return {os.path.basename(root): st.st_size}
         if not os.path.isdir(root):
             return out
         for d, _, files in os.walk(root):
             for f in files:
                 p = os.path.join(d, f)
-                try: out[os.path.relpath(p, root).replace("\\", "/")] = os.path.getsize(p)
+                try:
+                    st = os.stat(p); rel = os.path.relpath(p, root).replace("\\", "/")
+                    out[rel] = st.st_size
+                    if mtimes is not None: mtimes[rel] = int(st.st_mtime)
                 except OSError: pass
         return out
     if not exists("phone", root):
         return out
     if not is_dir("phone", root):
-        code, o = sh(f"stat -c %s {q(root)}")
-        return {pbase("phone", root): int(o)} if o.strip().isdigit() else {}
+        code, o = sh(f"stat -c '%s|%Y' {q(root)}")
+        size, _, mt = o.strip().partition("|")
+        if mtimes is not None and mt.isdigit(): mtimes[pbase("phone", root)] = int(mt)
+        return {pbase("phone", root): int(size)} if size.isdigit() else {}
     base = dslash(root)
-    p = subprocess.Popen([ADB, "shell", f"find {q(base)} -type f -print0 2>/dev/null | xargs -0 stat -c '%s|%n' 2>/dev/null"],
+    p = subprocess.Popen([ADB, "shell", f"find {q(base)} -type f -print0 2>/dev/null | xargs -0 stat -c '%s|%Y|%n' 2>/dev/null"],
                          stdout=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", creationflags=NOWIN)
     for line in p.stdout:
-        size, _, name = line.rstrip("\n").partition("|")
+        size, _, rest = line.rstrip("\n").partition("|")
+        mt, _, name = rest.partition("|")
         if size.isdigit() and name.startswith(base):
             out[name[len(base):]] = int(size)
+            if mtimes is not None and mt.isdigit(): mtimes[name[len(base):]] = int(mt)
     p.wait()
     return out
 
@@ -724,6 +737,7 @@ def content_mismatches(job, it, rels, algo):
         fs = ex.submit(hash_files, job, src_loc, [(src_p[r], it["src_map"][r]) for r in rels], algo, "src")
         fd = ex.submit(hash_files, job, dst_loc, [(dst_p[r], it["src_map"][r]) for r in rels], algo, "dst")
         hs, hd = fs.result(), fd.result()
+    for r in rels: it["hashes"][r] = (hs.get(src_p[r]), hd.get(dst_p[r]))   # kept for the receipt: no file is read twice
     return [r for r in rels if hs.get(src_p[r]) is None or hs.get(src_p[r]) != hd.get(dst_p[r])]
 
 
@@ -743,7 +757,8 @@ def scan_plan(job):
         name = pbase(src_loc, p)
         dname = top_names[name]
         job["name"] = name
-        src_map = file_map(src_loc, p)
+        mtimes = {}
+        src_map = file_map(src_loc, p, mtimes)
         if job.get("only") is not None:   # one half of a folder split across two drives
             src_map = {r: sz for r, sz in src_map.items() if r in job["only"]}
         single = len(src_map) == 1 and not is_dir(src_loc, p)
@@ -756,8 +771,10 @@ def scan_plan(job):
         have = {fold(r): sz for r, sz in found.items()}
         at = lambda r: fold(r if single else names[r])
         todo = [r for r, sz in src_map.items() if have.get(at(r)) != sz]     # same size already there = done (resume)
+        kept_set = set()
         if job.get("keep"):   # started by the assistant: never write over a file that is already there
-            job["kept"] += sum(at(r) in have for r in todo)
+            kept_set = {r for r in todo if at(r) in have}
+            job["kept"] += len(kept_set)
             todo = [r for r in todo if at(r) not in have]
             if any(x["name"].casefold() == name.casefold() for x in plan):
                 raise ValueError(f"Two selected items are both called “{name}”; copy them one at a time.")
@@ -766,7 +783,8 @@ def scan_plan(job):
         else:
             renamed = [[f"{name}/{r}", f"{dname}/{d}"] for r, d in sorted(names.items()) if r != d or name != dname]
         plan.append(dict(path=p, name=name, dname=dname, names=names, renamed=renamed, single=single,
-                         dst_root=dst_root, src_map=src_map, todo=todo, skipped=len(src_map) - len(todo)))
+                         dst_root=dst_root, src_map=src_map, todo=todo, skipped=len(src_map) - len(todo),
+                         mtimes=mtimes, kept_set=kept_set, copied=set(), recopied=set(), hashes={}, bad=set(), chunk_of={}))
         job["total"] += sum(src_map[r] for r in todo); job["files_total"] += len(todo)
     return plan
 
@@ -795,6 +813,181 @@ def make_chunks(plan, chunk_gb=0, count=0):
         for i, r in sorted(members): parts.setdefault(i, []).append(r)
         if parts: out.append([(plan[i], rels) for i, rels in parts.items()])
     return out
+
+
+def ev(job, kind, text):
+    job["events"].append(dict(t=time.time(), kind=kind, text=text))
+
+
+def gb(n):
+    return f"{n / 1024 ** 3:.2f} GB" if n >= 1024 ** 3 else f"{n / 1024 ** 2:.1f} MB"
+
+
+def hist_label(loc, path):
+    return (phone_status().get("name") or "Phone") if loc == "phone" else path
+
+
+def hist_start(job, plan):
+    first = job["paths"][0]
+    meta = dict(id=history.new_id(), kind="backup", started=time.time(), finished=None, state="running", by=job.get("by", "you"),
+                src_loc=job["src_loc"], src_label=hist_label(job["src_loc"], os.path.dirname(first) if job["src_loc"] == "pc" else first),
+                dst_loc=job["dst_loc"], dst=job["dst"], dst_label=job["dst"] if job["dst_loc"] == "pc" else hist_label("phone", "") + ":" + job["dst"],
+                files=sum(len(it["src_map"]) for it in plan), bytes=sum(sum(it["src_map"].values()) for it in plan),
+                chunk_gb=float(job.get("chunk_gb") or 0), chunk_count=int(job.get("chunk_count") or 0), chunks=[],
+                check=bool(job.get("check", True)), algo=job["hash_algo"], counts={}, result=None, last_verify=None, warnings=[],
+                items=[dict(name=it["name"], path=it["path"], dname=it["dname"], single=it["single"]) for it in plan],
+                events=job["events"])
+    job["hist"] = history.Run(meta, HIST_DIR, os.path.join(job["dst"], history.DIR_NAME) if job["dst_loc"] == "pc" else None)
+
+
+def hist_lines(job, plan):
+    counts, out = {}, []
+    for i, it in enumerate(plan):
+        for r in sorted(it["src_map"]):
+            if r in it["bad"]: st = "failed"
+            elif r in it["kept_set"]: st = "kept"
+            elif r in it["recopied"]: st = "recopied"
+            elif r in it["copied"]: st = "copied"
+            elif r in it["todo"]: st = "planned"
+            else: st = "skipped"
+            counts[st] = counts.get(st, 0) + 1
+            ln = dict(i=i, r=r, s=it["src_map"][r], m=it["mtimes"].get(r), st=st)
+            if not it["single"] and it["names"][r] != r: ln["d"] = it["names"][r]
+            hs, hd = it["hashes"].get(r, (None, None))
+            if hs: ln.update(h=hs, v=int(hs == hd))
+            out.append(ln)
+        if it["renamed"]: counts["renamed"] = counts.get("renamed", 0) + len(it["renamed"])
+    return out, counts
+
+
+def hist_save(job, plan, final=False):
+    """Write the receipt (a failure here must never stop or fail the copy)."""
+    run = job.get("hist")
+    if not run: return
+    try:
+        lines, counts = hist_lines(job, plan)
+        m = run.meta
+        res = job["results"]
+        m.update(counts=counts, state="running" if not final else job["state"])
+        if final:
+            m.update(finished=time.time(), result=dict(
+                ok=job["state"] == "done" and all(r["ok"] for r in res), checked=bool(res) and all(r["checked"] for r in res),
+                missing=sum(r["missing_n"] for r in res), wrong=sum(r["wrong_n"] for r in res), corrupt=sum(r["corrupt_n"] for r in res),
+                fixed=sum(r["fixed_n"] for r in res), kept=job["kept"], renamed=counts.get("renamed", 0), cached_reads=job["cached_reads"]),
+                duration=time.time() - m["started"])
+        run.save(lines)
+        job["history_warnings"] = m["warnings"]
+    except Exception as e:
+        job["history_error"] = str(e)
+
+
+_drive_dirs = {"t": 0, "v": []}
+
+
+def hist_dirs():
+    """The app's own receipts, plus any found on connected drives (in <drive>\\.. or <drive>\\<folder>\\..)."""
+    if time.time() - _drive_dirs["t"] > 5:
+        found = []
+        for d in drives():
+            try:
+                cands = [d["path"]] + [e.path for e in os.scandir(d["path"]) if e.is_dir(follow_symlinks=False)]
+            except OSError:
+                continue
+            found += [os.path.join(c, history.DIR_NAME) for c in cands if os.path.isdir(os.path.join(c, history.DIR_NAME))]
+        _drive_dirs.update(t=time.time(), v=found)
+    return [HIST_DIR] + _drive_dirs["v"]
+
+
+def run_verify(job, meta):
+    """Check every file a receipt lists against what is on the backup now: it exists, its size, and its content
+    (read from the disk). With the phone connected, also list what is on the phone but in no receipt."""
+    job.update(procs=set(), log=[], hashed=0, hashed_src=0, hashed_dst=0, busy_src=0, busy_dst=0, cached_reads=0,
+               hash_total=0, hash_total_src=0, hash_total_dst=0, t_hash=0, state="scanning", verify={})
+    loc, algo = meta.get("dst_loc") or "pc", meta.get("algo") or "sha256"
+    try:
+        rows = list(history.lines(dict(meta)))
+        want, other = [], 0
+        for ln in rows:
+            sp, dp = history.paths(meta, ln)
+            if ln.get("st") in history.COPIED and dp: want.append((ln, sp, dp))
+            else: other += 1
+        if want and loc == "pc":
+            root = os.path.splitdrive(want[0][2])[0] + "\\"
+            if not os.path.isdir(meta["dst"] or root):
+                raise OSError(f"The backup isn't connected: {meta['dst'] or root} can't be found.")
+        elif want and phone_status()["state"] != "ok":
+            raise OSError("The phone holding the backup isn't connected.")
+        missing, size_diff, todo = [], [], []
+        for ln, sp, dp in want:
+            if job["cancel"]: raise InterruptedError("Cancelled")
+            try:
+                size = os.path.getsize(dp) if loc == "pc" else ln["s"]   # a phone backup is checked by content alone
+            except OSError:
+                missing.append(dp); continue
+            if size != ln["s"]: size_diff.append(f"{dp}  (is {size}, was {ln['s']})")
+            else: todo.append((ln, dp))
+        total = sum(ln["s"] for ln, _ in todo)
+        job.update(hash_total=total, hash_total_dst=total, state="checking contents", t_hash=time.time())
+        have = [(ln, dp) for ln, dp in todo if ln.get("h")]
+        hd = hash_files(job, loc, [(dp, ln["s"]) for ln, dp in have], algo, "dst")
+        differs = [dp for ln, dp in have if hd.get(dp) and hd[dp] != ln["h"]]
+        unreadable = [dp for ln, dp in have if hd.get(dp) is None and (loc == "phone" or os.path.exists(dp))]
+        if loc == "phone": missing += [dp for ln, dp in have if hd.get(dp) is None]; unreadable = []
+        v = dict(checked=len(todo), size_only=len(todo) - len(have), not_expected=other, dst=meta["dst"],
+                 missing=missing[:500], missing_n=len(missing), size_differs=size_diff[:500], size_differs_n=len(size_diff),
+                 content_differs=differs[:500], content_differs_n=len(differs), unreadable=unreadable[:500], unreadable_n=len(unreadable),
+                 cached_reads=job["cached_reads"], phone=None)
+        if meta.get("src_loc") == "phone" and not job.get("no_phone") and phone_status()["state"] == "ok":
+            job["state"] = "listing the phone"
+            cat, listed, new, weak = history.catalogue(history.runs(hist_dirs())), 0, [], 0
+            for it in meta["items"]:
+                for r in file_map("phone", it["path"]):
+                    p = it["path"] if it["single"] else it["path"].rstrip("/") + "/" + r
+                    listed += 1; e = cat.get(history._key("phone", p))
+                    if not e: new.append(p)
+                    elif not e["v"]: weak += 1
+            v["phone"] = dict(listed=listed, not_backed_up=new[:500], not_backed_up_n=len(new), unverified_n=weak)
+        v["ok"] = not (missing or size_diff or differs or unreadable)
+        job["verify"] = v
+        job["state"] = "done"
+        text = (f"Verified {v['checked']} file(s) against the receipt: " +
+                ("all there and matching" if v["ok"] else f"{len(missing)} missing, {len(size_diff)} wrong size, {len(differs)} different content, {len(unreadable)} unreadable"))
+        meta = {k: x for k, x in meta.items() if not k.startswith("_")}
+        meta["last_verify"] = dict(t=time.time(), ok=v["ok"], checked=v["checked"], missing=len(missing), size_differs=len(size_diff),
+                                   content_differs=len(differs), unreadable=len(unreadable))
+        meta["events"] = meta.get("events", []) + [dict(t=time.time(), kind="verify", text=text)]
+        drive = os.path.join(meta["dst"], history.DIR_NAME) if loc == "pc" and meta.get("dst") and os.path.isdir(meta["dst"]) else None
+        history.Run(meta, HIST_DIR, drive).save(rows)
+        note("app", "job", text)
+    except InterruptedError:
+        job["state"] = "cancelled"
+    except Exception as e:
+        job["errors"].append(str(e)); job["state"] = "failed"
+    job["finished_at"] = time.time()
+
+
+def start_verify(key, by="you", no_phone=False):
+    """Verify the run with this id, or every run that backed up into/out of this folder. Returns the job ids."""
+    all_runs = history.runs(hist_dirs())
+    m = history.pick(all_runs, key)
+    metas = [m] if m else []
+    if not m:
+        want = os.path.normcase(os.path.abspath(key)).rstrip("\\") if not key.startswith("/") else key
+        metas = [x for x in all_runs if x.get("kind") != "deletion" and x.get("dst") and
+                 os.path.normcase(os.path.abspath(x["dst"])).rstrip("\\").startswith(want)]
+    if not metas: raise ValueError("No history run or backup folder matches that.")
+    jobs = []
+    for x in metas:
+        j = new_job(kind="verify", dst=x["dst_label"], by=by, no_phone=no_phone)
+        j["name"] = "Verify"
+        j["state"] = "scanning"
+        jobs.append((j, x))
+    threading.Thread(target=lambda: [run_verify(j, x) for j, x in jobs], daemon=True).start()
+    return [j["id"] for j, _ in jobs]
+
+
+def public_run(m):
+    return {k: v for k, v in m.items() if not k.startswith("_")}
 
 
 def chunk_bytes(chunk):
@@ -826,9 +1019,10 @@ def run_backup(job):
     chunk_gb, count = float(job.get("chunk_gb") or 0), int(job.get("chunk_count") or 0)
     chunking = chunk_gb > 0 or count > 0
     check = job.get("check", True)
-    job.update(procs=set(), log=[], files_done=0, results=[], chunk_i=0, chunk_n=0, chunk_sizes=[], files_total=0,
+    job.update(events=[], procs=set(), log=[], files_done=0, results=[], chunk_i=0, chunk_n=0, chunk_sizes=[], files_total=0,
                hashed=0, hash_total=0, hash_algo="", note="", t_hash=0, kept=0, cached_reads=0,
                hashed_src=0, hashed_dst=0, busy_src=0, busy_dst=0)
+    plan, chunks = [], []
     try:
         algo = "sha256"
         if check and "phone" in (src_loc, dst_loc):
@@ -839,6 +1033,15 @@ def run_backup(job):
         chunks = make_chunks(plan, chunk_gb, count) if chunking else [[(it, sorted(it["todo"]))] for it in plan if it["todo"]]
         sizes = [chunk_bytes(c) for c in chunks] if chunking else []
         job.update(state="copying", chunk_sizes=sizes, chunk_n=len(sizes), t0=time.time())
+        hist_start(job, plan)
+        job["hist"].meta["chunks"] = [dict(bytes=b, files=sum(len(rels) for _, rels in c), retried=0, failed=0) for b, c in zip(sizes, chunks)]
+        for ci, c in enumerate(chunks):
+            for it, rels in c:
+                for r in rels: it["chunk_of"][r] = ci
+        ev(job, "scan", f"Scanned {sum(len(it['src_map']) for it in plan)} file(s): {job['files_total']} to copy, "
+           f"{sum(it['skipped'] for it in plan)} already there" + (f", {job['kept']} different ones left alone" if job["kept"] else ""))
+        if chunking: ev(job, "plan", f"{len(sizes)} chunk(s): " + ", ".join(gb(b) for b in sizes))
+        hist_save(job, plan)
         for ci, chunk in enumerate(chunks):
             if job["cancel"]: raise InterruptedError("Cancelled")
             job.update(chunk_i=ci)
@@ -877,16 +1080,24 @@ def run_backup(job):
             finally:
                 stop.set()
             job["done"] += size; job["cur"] = 0
+            for it, rels in chunk: it["copied"].update(rels)
             if chunking:   # check this chunk landed before moving on; retry anything missing once
                 job["state"] = "verifying chunk"
+                retried = 0
                 for it, rels in chunk:
                     got = sizes_at_dst(job, it)
                     bad = [r for r in rels if got.get(r) != it["src_map"][r]]
                     if bad:
                         copy_files(job, it, bad)
+                        it["recopied"].update(bad); retried += len(bad)
                 job["state"] = "copying"
+                job["hist"].meta["chunks"][ci]["retried"] = retried
+                ev(job, "chunk", f"Chunk {ci + 1} of {len(chunks)} copied ({gb(size)}, {job['hist'].meta['chunks'][ci]['files']} files)"
+                   + (f"; {retried} file(s) were missing or the wrong size and were copied again" if retried else ""))
+                hist_save(job, plan)
         # final verification: every source file must be at the destination with the same size
         job["state"] = "verifying"
+        hist_save(job, plan)
         checks = []
         for it in plan:
             target = pjoin(dst_loc, dst, it["dname"])
@@ -900,10 +1111,12 @@ def run_backup(job):
                        renamed=it["renamed"][:500], renamed_n=len(it["renamed"]),
                        corrupt=[], corrupt_n=0, fixed_n=0, ok=not missing and not wrong)
             job["results"].append(res)
+            it["bad"].update(missing, wrong)
             if check:   # only files that are there at the right size can be compared by content
                 checks.append((it, res, [r for r in it["src_map"] if got.get(r) == it["src_map"][r]]))
         if check:
             job["hash_total"] = sum(2 * it["src_map"][r] for it, _, rels in checks for r in rels)
+            ev(job, "check", f"Checking the contents of {sum(len(rels) for _, _, rels in checks)} file(s) on both sides")
             job.update(state="checking contents", t_hash=time.time())
             for it, res, rels in checks:
                 bad = content_mismatches(job, it, rels, algo)
@@ -915,11 +1128,14 @@ def run_backup(job):
                     files_done = job["files_done"]
                     copy_files(job, it, redo)
                     job["files_done"] = files_done
+                    it["recopied"].update(redo)
+                    ev(job, "recopied", f"{len(redo)} file(s) changed on the way and were copied again")
                     job["note"] = ""
                     job["hash_total"] += sum(2 * it["src_map"][r] for r in redo)
                     still = content_mismatches(job, it, redo, algo)
                     fixed = len(redo) - len(still)
                     bad = [r for r in bad if r not in redo] + still
+                it["bad"].update(bad)
                 res.update(checked=True, corrupt=bad[:500], corrupt_n=len(bad), fixed_n=fixed,
                            ok=res["ok"] and not bad)
         job["state"] = "done"
@@ -928,9 +1144,20 @@ def run_backup(job):
             try: p.kill()
             except OSError: pass
         job["state"] = "cancelled"
+        ev(job, "cancelled", "Stopped before it finished")
     except Exception as e:
         job["errors"].append(str(e)); job["state"] = "failed"
+        ev(job, "failed", str(e))
     job["finished_at"] = time.time()
+    n_renamed = sum(len(it["renamed"]) for it in plan)
+    if n_renamed: ev(job, "renamed", f"{n_renamed} name(s) were changed because Windows can't keep them (the old and new names are in the file list)")
+    if job["state"] == "done":
+        n_bad = sum(len(it["bad"]) for it in plan)
+        ev(job, "done", f"Finished: {n_bad} file(s) are missing or different" if n_bad
+           else "Finished: everything arrived" + (" and matched byte for byte" if check else ""))
+    for ci, c in enumerate(chunks):
+        if chunking and job.get("hist"): job["hist"].meta["chunks"][ci]["failed"] = sum(1 for it, rels in c for r in rels if r in it["bad"])
+    hist_save(job, plan, final=True)
     ok = job["state"] == "done" and all(r["ok"] for r in job["results"])
     note("app", "job", f"Copy to {dst}: " + ("copied and checked" if ok else "finished with problems" if job["state"] == "done" else job["state"])
          + (f"; {job['kept']} different file(s) already there were left alone" if job["kept"] else ""))
@@ -1035,6 +1262,15 @@ class Handler(BaseHTTPRequestHandler):
         if not self.authed(qs, u.path):
             return self.js({"error": "forbidden"}, 403)
         try:
+            if u.path == "/api/history/runs":
+                return self.js({"runs": [public_run(m) for m in history.runs(hist_dirs())]})
+            if u.path == "/api/history/run":
+                m = history.pick(history.runs(hist_dirs()), g("id"))
+                if not m: return self.js({"error": "gone", "message": "No such run."}, 404)
+                rows, n = history.page(m, g("q"), g("status"), int(g("offset", "0")), int(g("limit", "200")))
+                return self.js({"run": public_run(m), "rows": rows, "total": n})
+            if u.path == "/api/history/find":
+                return self.js({"hits": history.find(history.runs(hist_dirs()), g("q"), g("date"))})
             if u.path == "/api/agent/state":
                 return self.js({"view": AGENT["view"] if window_open() else None, "window": window_open(), "paused": AGENT["paused"],
                                 "jobs": [job_summary(j) for j in list(JOBS.values())],
@@ -1131,6 +1367,24 @@ class Handler(BaseHTTPRequestHandler):
                 job = new_job(**{k: old.get(k) for k in ("kind", "src_loc", "paths", "dst_loc", "dst", "chunk_gb", "chunk_count", "dst_title", "only", "check")})
                 threading.Thread(target=run_backup, args=(job,), daemon=True).start()
                 return self.js({"id": job["id"]})
+            if u.path == "/api/history/verify":
+                who = "assistant" if self.headers.get("X-Token") == AGENT_TOKEN else "you"
+                try: ids = start_verify(b["id"], who, bool(b.get("no_phone")))
+                except ValueError as e: return self.js({"error": "none", "message": str(e)}, 404)
+                note(who, "do", f"Started verifying {b['id']} against its history")
+                return self.js({"jobs": ids})
+            if u.path == "/api/history/record_deletion":
+                loc, base = b["src_loc"], b.get("path") or ""
+                files = [f if f.startswith("/") or (len(f) > 1 and f[1] == ":") else pjoin(loc, base, f) for f in b["files"]]
+                out = history.record_deletion(history.runs(hist_dirs()), HIST_DIR, loc, hist_label(loc, base), base, files, bool(b.get("force")))
+                note("assistant" if self.headers.get("X-Token") == AGENT_TOKEN else "you", "do",
+                     f"Recorded {out['files']} deleted file(s)" if out["recorded"] else f"Refused to record a deletion: {out['unverified_n']} file(s) have no content-verified copy")
+                return self.js(out)
+            if u.path == "/api/history/import":
+                try: out = history.import_fingerprints(b["path"], HIST_DIR)
+                except (OSError, ValueError) as e: return self.js({"error": "import", "message": str(e)}, 400)
+                note("assistant" if self.headers.get("X-Token") == AGENT_TOKEN else "you", "do", f"Imported {out['files']} files from {os.path.basename(b['path'])} into the history")
+                return self.js(out)
             if u.path == "/api/plan":
                 try: return self.js(preview_chunks(b))
                 except ValueError as e: return self.js({"error": "plan", "message": str(e)}, 400)

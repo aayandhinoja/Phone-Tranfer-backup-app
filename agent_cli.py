@@ -7,6 +7,11 @@
   python agent_cli.py select phone:DCIM Camera Screenshots
   python agent_cli.py copy phone:DCIM/Camera "E:\\Phone Backup" --chunk-gb 10 --wait   (or --chunks 3)
   python agent_cli.py job JOB              (chunks, check progress, flagged and renamed files)
+  python agent_cli.py history [RUN] [--files] [--q TEXT] [--status failed]
+  python agent_cli.py find IMG_0042 [--date 2026-12-01]    (a name, part of a path, or a SHA-256 prefix)
+  python agent_cli.py verify RUN-or-"E:\\Phone Backup" [--no-phone]
+  python agent_cli.py record-deletion --source phone:DCIM/Camera --list deleted.txt [--force]   (only writes a note)
+  python agent_cli.py import-fingerprints "E:\\Laptop Backup\\step2-fingerprints.json"
   python agent_cli.py watch [JOB]          (alias: wait)
   python agent_cli.py cancel JOB
   python agent_cli.py say "Camera is copied"
@@ -108,7 +113,8 @@ def job_line(j):
     if j["bad"]: s += f"  [{j['bad']} files not right]"
     if j.get("renamed"): s += f"  [{j['renamed']} renamed for Windows]"   # .get: an app started before an update
     if j.get("chunks"): s += "  chunks: " + ", ".join(map(human, j["chunks"]))
-    for who, x in zip(("source", "copy"), j.get("sides") or []):
+    for x in j.get("sides") or []:
+        who = "source" if x.get("side") == "src" else "copy"
         s += f"  | {who} read {human(x['done'])} of {human(x['total'])} at {human(x['speed'])}/s"
     if j["errors"]: s += "  errors: " + " | ".join(j["errors"])
     return s
@@ -126,6 +132,19 @@ def watch(state, jid, every=2.0):
         if lines and lines != last: print(lines, file=sys.stderr, flush=True); last = lines
         if all(j["finished"] for j in mine): return mine
         time.sleep(every)
+
+
+def when(t):
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(t))
+
+
+def run_line(m):
+    r = m.get("result") or {}
+    state = m["state"] if m.get("kind") == "backup" else m.get("kind", "")
+    check = "" if m.get("kind") != "backup" else ("  checked" if r.get("checked") else "  not content-checked")
+    chunks = f"  {len(m['chunks'])} chunks" if len(m.get("chunks") or []) > 1 else ""
+    return (f"{m['id']}  {when(m['started'])}  {m['src_label']} -> {m['dst_label']}  {m['files']} files {human(m['bytes'] or 0)}  {state}"
+            + ("  OK" if r.get("ok") else "  PROBLEMS" if r else "") + check + chunks + ("  verified " + when(m["last_verify"]["t"]) if m.get("last_verify") else ""))
 
 
 def succeeded(j):
@@ -159,6 +178,58 @@ def run(a):
                 if r[key + "_n"] > len(r[key]): text.append(f"  ... {r[key + '_n'] - len(r[key])} more {label}")
             text += [f"  renamed: {was} -> {now}" for was, now in r.get("renamed", [])]
         return j, "\n".join(text), 0
+    if a.cmd == "history":
+        if not a.run:
+            runs = call(state, "/api/history/runs")["runs"]
+            return {"runs": runs}, "\n".join(run_line(m) for m in runs) or "(no history yet)", 0
+        j = call(state, "/api/history/run", id=a.run, q=a.q, status=a.status, limit=a.limit if a.files or a.q or a.status else 0)
+        m = j["run"]
+        text = [run_line(m), f"source: {m['src_label']}   copy: {m['dst_label']}   algorithm: {m.get('algo')}   drive copy of this record: {m.get('drive_copy')}"]
+        if m.get("chunks"): text.append("chunks: " + ", ".join(f"{human(c['bytes'])} ({c['files']} files" + (f", {c['retried']} re-copied" if c["retried"] else "") + (f", {c['failed']} failed" if c["failed"] else "") + ")" for c in m["chunks"]))
+        text += [f"  {time.strftime('%H:%M:%S', time.localtime(e['t']))} {e['kind']}: {e['text']}" for e in m.get("events", [])]
+        text += m.get("warnings", [])
+        if m.get("last_verify"): text.append("last verify: " + json.dumps(m["last_verify"]))
+        if a.files or a.q or a.status:
+            text.append(f"files ({j['total']} match):")
+            text += [f"  {r['st']:<9} {'ok ' if r.get('v') else '   '} {human(r.get('s') or 0):>10}  {r['sp']}" + (f"  ->  {r['dp']}" if r.get("dp") else "") for r in j["rows"]]
+        return j, "\n".join(text), 0
+    if a.cmd == "find":
+        hits = call(state, "/api/history/find", q=a.query, date=a.date or "")["hits"]
+        text = []
+        for h in hits:
+            text.append(f"{h['source']}  ({human(h['size'] or 0)}, on {h['where']})" + (f"  DELETED from the source {when(h['deleted']['when'])}" if h["deleted"] else ""))
+            text += [f"    run {c['run']} {when(c['when'])}: {c['state']} -> {c['path']}  content verified: {'yes' if c['verified'] else 'NO'}" for c in h["copies"]]
+        return {"hits": hits}, "\n".join(text) or "Not in any history run.", 0 if hits else 1
+    if a.cmd == "verify":
+        key = parse(a.target)[1] if os.path.exists(a.target) else a.target   # long names, like the receipts hold
+        ids = call(state, "/api/history/verify", {"id": key, "no_phone": a.no_phone})["jobs"]
+        outs, code = [], 0
+        for jid in ids:
+            watch(state, jid)
+            j = call(state, "/api/job", id=jid)
+            v = j.get("verify") or {}
+            if j["state"] != "done": outs.append(f"{jid}: {j['state']} {' '.join(j.get('errors', []))}"); code = 1; continue
+            outs.append(f"{j.get('dst')}: " + ("all matched" if v["ok"] else "PROBLEMS") + f" ({v['checked']} files checked, {v['size_only']} by size only)")
+            for label, k in (("missing", "missing"), ("wrong size", "size_differs"), ("content differs", "content_differs"), ("unreadable", "unreadable")):
+                outs += [f"  {label}: {x}" for x in v[k]]
+                if v[k + "_n"] > len(v[k]): outs.append(f"  ... {v[k + '_n'] - len(v[k])} more {label}")
+            p = v.get("phone")
+            if p:
+                outs.append(f"  phone: {p['listed']} files now; {p['not_backed_up_n']} in no history, {p['unverified_n']} only without a content check")
+                outs += [f"    not backed up: {x}" for x in p["not_backed_up"]]
+            code = code or (0 if v["ok"] else 1)
+        return {"jobs": ids}, "\n".join(outs), code
+    if a.cmd == "record-deletion":
+        loc, path = parse(a.source)
+        files = [l.strip() for l in (open(a.list, encoding="utf-8") if a.list != "-" else sys.stdin) if l.strip()]
+        if loc == "pc": files = [os.path.realpath(f) if "~" in f else f for f in files]   # long names, like the receipts hold
+        out = call(state, "/api/history/record_deletion", {"src_loc": loc, "path": path, "files": files, "force": a.force})
+        text = (f"recorded {out['files']} deleted file(s) as {out['id']}" if out["recorded"] else "NOT recorded") + \
+            (f"; {out['unverified_n']} had no content-verified copy" if out["unverified_n"] else "")
+        return out, "\n".join([text] + [f"  unverified: {x}" for x in out["unverified"]]), 0 if out["recorded"] and not out["unverified_n"] else 1
+    if a.cmd == "import-fingerprints":
+        out = call(state, "/api/history/import", {"path": os.path.abspath(a.path)})
+        return out, f"imported {out['files']} files as run {out['id']} ({out['counts'].get('failed', 0)} did not match)", 0
     if a.cmd in ("ls", "breakdown"):
         loc, path = parse(a.path)
         if loc == "home": raise Fail("Give a phone: or PC folder.")
@@ -236,6 +307,13 @@ def main(argv=None):
     c.add_argument("--no-check", action="store_true", help="skip comparing file contents afterwards")
     c.add_argument("--wait", action="store_true")
     for n in ("watch", "wait"): add(n).add_argument("job", nargs="?")
+    h = add("history"); h.add_argument("run", nargs="?"); h.add_argument("--files", action="store_true")
+    h.add_argument("--q", default=""); h.add_argument("--status", default=""); h.add_argument("--limit", type=int, default=200)
+    f = add("find"); f.add_argument("query"); f.add_argument("--date")
+    v = add("verify"); v.add_argument("target", help="a run id, or a backup folder"); v.add_argument("--no-phone", action="store_true")
+    d = add("record-deletion"); d.add_argument("--source", required=True); d.add_argument("--list", required=True, help="file with one path per line, or - for stdin")
+    d.add_argument("--force", action="store_true", help="record it even if some files have no verified copy (they are flagged)")
+    add("import-fingerprints").add_argument("path")
     add("cancel").add_argument("job")
     add("job").add_argument("job")
     add("say").add_argument("text", nargs="+")

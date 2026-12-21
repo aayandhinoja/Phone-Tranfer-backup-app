@@ -255,6 +255,27 @@ select { background: var(--field); color: var(--text); border: 1px solid var(--l
 .toast { position: fixed; left: 50%; bottom: 44px; transform: translateX(-50%); z-index: 60; background: var(--bar); border: 1px solid var(--line2);
          border-radius: 6px; padding: 10px 16px; box-shadow: var(--shadow); display: flex; gap: 10px; align-items: center; animation: rise .16s; }
 .toast.bad { border-color: var(--bad); }
+/* ---------- History */
+.hist { width: min(1020px, calc(100vw - 32px)); height: min(700px, calc(100vh - 40px)); }
+.hist .bd { padding: 0; display: grid; grid-template-rows: auto auto 1fr; flex: 1; min-height: 0; overflow: hidden; }
+.hist .top { padding: 16px 22px 6px; } .hist .top h2 { margin: 0 0 2px; }
+.hbar { display: flex; gap: 8px; padding: 8px 22px 12px; }
+.hbar .search { flex: 1; width: auto; } .hbar input[type=date] { flex: none; width: 150px; }
+.hbody { overflow: auto; background: var(--bg); border-top: 1px solid var(--line); padding: 8px 14px 14px; user-select: text; }
+.hrow { display: grid; grid-template-columns: 130px minmax(0, 1fr) 70px 80px 60px 70px 130px; gap: 10px; align-items: center; padding: 8px 8px; border-radius: 6px; border: 1px solid transparent; cursor: pointer; }
+.hrow:hover { background: var(--hover); border-color: var(--selb); }
+.hrow.hd { color: var(--faint); cursor: default; background: none; border-color: transparent; }
+.hrow > div { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hrow .ok { color: var(--ok); } .hrow .bad { color: var(--bad); }
+.hsec { font-weight: 600; margin: 16px 0 6px; }
+.hev { display: grid; grid-template-columns: 70px 90px 1fr; gap: 6px 10px; color: var(--dim); }
+.hfile { display: grid; grid-template-columns: 78px 24px 80px minmax(0, 1fr); gap: 10px; padding: 3px 6px; color: var(--dim); font-size: 12px; border-bottom: 1px solid var(--line); }
+.hfile > div { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hfile .f { color: var(--bad); }
+.hhit { padding: 8px 6px; border-bottom: 1px solid var(--line); } .hhit .c { color: var(--dim); margin: 3px 0 0 14px; word-break: break-all; }
+.hctl { display: flex; gap: 8px; align-items: center; margin: 8px 0; flex-wrap: wrap; }
+.hctl .search { width: 240px; } .hctl select { height: 30px; }
+
 /* ---------- agent mode: the assistant's panel, cursor and "working" glow */
 .agentpane { display: none; flex-direction: column; min-height: 0; border-left: 1px solid var(--line); background: var(--bg); grid-column: 4; }
 .tree { grid-column: 1; } .list { grid-column: 2; } .preview { grid-column: 3; }
@@ -318,6 +339,7 @@ main.agent .agentpane { display: flex; }
   <div class="grow"></div>
   <div class="pill" id="pill"><span class="dot"></span><span id="pilltext">Looking for your phone…</span></div>
   <button class="b" id="pvtoggle" title="Preview pane (Alt+P)"><svg class="ic" viewBox="0 0 16 16"><rect x="1.5" y="2.5" width="13" height="11" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M10 2.5v11" stroke="currentColor" stroke-width="1.2"/></svg>Preview</button>
+  <button class="b" id="histbtn" title="Every copy, what was in it, and where a file went"><svg class="ic" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.2" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M8 4.5V8l2.4 1.6" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>History</button>
   <button class="b" id="agbtn" title="Assistant panel: what it is doing, and every copy"><svg class="ic" viewBox="0 0 16 16"><path d="M3 2.5 13 7.6l-4.3 1.1L7 13z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>Assistant</button>
 </div>
 <main id="main">
@@ -798,7 +820,7 @@ function modal(html, cls = "") {
   s.innerHTML = `<div class="dlg ${cls}" role="dialog" aria-modal="true">${html}</div>`;
   document.body.appendChild(s);
   const close = () => s.remove();
-  s.addEventListener("mousedown", e => { if (e.target === s && !cls.includes("prog") && !cls.includes("copy") && !cls.includes("bk")) close(); });
+  s.addEventListener("mousedown", e => { if (e.target === s && !cls.includes("prog") && !cls.includes("copy") && !cls.includes("bk") && !cls.includes("hist")) close(); });
   s.tabIndex = -1; s.focus();
   return { el: $(".dlg", s), scrim: s, close };
 }
@@ -1323,6 +1345,115 @@ function breakdown(startPath) {
   start(startPath);
 }
 
+// ------------------------------------------------------------------ History  (receipts: what was copied, where it went, was it checked)
+function history() {
+  const m = modal(`<div class="bd"><div class="top"><h2>History</h2><div class="muted">Every copy, what was in it, and whether each file was checked.</div></div>
+      <div class="hbar"><input class="search" id="hq" placeholder="Where is it? A file name, part of a path, or a SHA-256" spellcheck="false" aria-label="Find a file">
+        <input class="search" id="hdate" type="date" title="Only files from this day" aria-label="Day"><button class="btn" id="hgo">Find</button></div>
+      <div class="hbody" id="hbody"></div></div>
+    <div class="ft"><button class="btn" id="hback" hidden>Back</button><span style="flex:1"></span><button class="btn go" id="hclose">Close</button></div>`, "hist");
+  const body = $("#hbody", m.el); let poll = 0, closed = false;
+  const stop = () => { clearTimeout(poll); poll = 0; };
+  const close = () => { closed = true; stop(); m.close(); };
+  const dur = s => s ? fmtEta(Math.max(1, s)) : "";
+  const when = t => t ? fmtDate(t) : "";
+  const sizeOf = b => human(b || 0);
+  let back = () => {};
+  const setBack = f => { back = f; $("#hback", m.el).hidden = !f; };
+  const fail = e => { body.innerHTML = emptyHTML("Couldn't read the history", esc(e.message)); };
+
+  async function list() {
+    stop(); setBack(null); $("#hq", m.el).value = ""; body.innerHTML = `<div class="empty" style="position:static;margin:40px">Loading…</div>`;
+    let runs; try { runs = (await api("/api/history/runs")).runs; } catch (e) { return fail(e); }
+    if (!runs.length) { body.innerHTML = emptyHTML("No history yet", "Every copy from now on leaves a receipt here."); return; }
+    const status = r => {
+      const x = r.result || {};
+      if (r.kind === "deletion") return `<span>deleted from the source</span>`;
+      if (r.kind === "import") return `<span class="${x.ok ? "ok" : "bad"}">${x.ok ? "✓ imported" : "⚠ " + x.failed + " didn't match"}</span>`;
+      if (r.state === "running") return "running…";
+      if (r.state !== "done") return `<span class="bad">${esc(r.state)}</span>`;
+      return x.ok ? `<span class="ok">✓ ${x.checked ? "copied and checked" : "copied, not checked"}</span>` : `<span class="bad">⚠ problems</span>`;
+    };
+    body.innerHTML = `<div class="hrow hd"><div>When</div><div>From → to</div><div>Files</div><div>Size</div><div>Chunks</div><div>Took</div><div>Result</div></div>` +
+      runs.map(r => `<div class="hrow" data-id="${esc(r.id)}" title="${esc(r.id)}"><div>${when(r.started)}</div><div>${esc(r.src_label)} → ${esc(r.dst_label)}</div>
+        <div>${(r.files || 0).toLocaleString()}</div><div>${sizeOf(r.bytes)}</div><div>${(r.chunks || []).length > 1 ? r.chunks.length : "—"}</div>
+        <div>${dur(r.finished && r.finished - r.started)}</div><div>${status(r)}${r.last_verify ? ` <span title="Last verified ${when(r.last_verify.t)}">${r.last_verify.ok ? "✓✓" : "⚠"}</span>` : ""}</div></div>`).join("");
+    body.querySelectorAll(".hrow[data-id]").forEach(el => el.onclick = () => run(el.dataset.id));
+  }
+
+  async function run(id, q = "", status = "", offset = 0) {
+    stop(); setBack(list);
+    let j; try { j = await api(`/api/history/run?${qs({ id, q, status, offset, limit: 100 })}`); } catch (e) { return fail(e); }
+    const r = j.run, x = r.result || {}, c = r.counts || {};
+    const counts = Object.entries(c).map(([k, v]) => `${v.toLocaleString()} ${k}`).join(", ");
+    body.innerHTML = `<h3 style="margin:8px 0 2px">${esc(r.src_label)} → ${esc(r.dst_label)}</h3>
+      <div class="kv" style="grid-template-columns:130px 1fr"><span>When</span><span>${when(r.started)}${r.finished ? ` (took ${dur(r.finished - r.started)})` : ""}</span>
+        <span>Files</span><span>${(r.files || 0).toLocaleString()} · ${sizeOf(r.bytes)}${counts ? ` · ${esc(counts)}` : ""}</span>
+        ${r.kind === "backup" ? `<span>Chunks</span><span>${r.chunk_gb ? `by size, ${r.chunk_gb} GB` : r.chunk_count ? `by number, ${r.chunk_count}` : "not chunked"}</span>
+        <span>Content check</span><span>${r.check ? "yes (" + esc((r.algo || "sha256").toUpperCase()) + ")" : "no, sizes only"}${x.cached_reads ? ` · ${x.cached_reads} read(s) may have come from memory` : ""}</span>` : ""}
+        <span>Result</span><span class="${x.ok ? "ok" : x.ok === false ? "bad" : ""}">${x.ok ? "everything arrived" + (x.checked ? " and matched" : "") : x.ok === false ? `${x.missing || 0} missing, ${x.wrong || 0} wrong size, ${x.corrupt || 0} different content` : esc(r.state)}</span>
+        ${r.last_verify ? `<span>Last verified</span><span class="${r.last_verify.ok ? "ok" : "bad"}">${when(r.last_verify.t)}: ${r.last_verify.ok ? "all " + r.last_verify.checked + " files matched" : r.last_verify.missing + " missing, " + (r.last_verify.size_differs + r.last_verify.content_differs) + " different"}</span>` : ""}
+        <span>Record</span><span title="${esc(r.id)}">${esc(r.id)}${r.drive_copy === false ? " · not saved on the drive" : r.dst_loc === "pc" && r.kind === "backup" ? " · also saved on the drive" : ""}</span></div>
+      ${(r.warnings || []).map(w => `<div class="bad" style="margin-top:6px">${esc(w)}</div>`).join("")}
+      ${r.kind === "backup" || r.kind === "import" ? `<div class="hctl"><button class="btn go" id="hverify" title="Read every file on the backup again, from the disk, and compare it with this record">Verify against the backup</button><span class="muted">Needs the backup connected. With the phone connected it also lists what isn't backed up.</span></div><div id="hvres"></div>` : ""}
+      ${(r.chunks || []).length > 1 ? `<div class="hsec">Chunks</div><div class="hev">${r.chunks.map((k, i) => `<span>${i + 1}</span><span>${sizeOf(k.bytes)}</span><span>${k.files.toLocaleString()} files${k.retried ? `, ${k.retried} re-copied` : ""}${k.failed ? `, <b class="bad">${k.failed} failed</b>` : ""}</span>`).join("")}</div>` : ""}
+      <div class="hsec">What happened</div><div class="hev">${(r.events || []).map(e => `<span>${new Date(e.t * 1000).toLocaleTimeString("en-GB")}</span><span>${esc(e.kind)}</span><span>${esc(e.text)}</span>`).join("")}</div>
+      <div class="hsec">Files (${j.total.toLocaleString()}${q || status ? " match" : ""})</div>
+      <div class="hctl"><input class="search" id="hfq" placeholder="Search names or hashes" value="${esc(q)}" spellcheck="false">
+        <select id="hfs"><option value="">all states</option>${["copied", "skipped", "recopied", "kept", "failed", "planned"].map(s => `<option${s === status ? " selected" : ""}>${s}</option>`).join("")}</select>
+        <button class="btn" id="hfprev"${offset ? "" : " disabled"}>Previous</button><button class="btn" id="hfnext"${offset + 100 < j.total ? "" : " disabled"}>Next</button>
+        <span class="muted">${j.total ? `${offset + 1}–${Math.min(j.total, offset + 100)}` : ""}</span></div>
+      ${j.rows.map(f => `<div class="hfile" title="${esc(f.sp)}${f.dp ? "  →  " + esc(f.dp) : ""}${f.h ? "\n" + f.h : ""}"><div class="${f.st === "failed" ? "f" : ""}">${f.st}</div><div>${f.v ? "✓" : ""}</div><div>${sizeOf(f.s)}</div>
+        <div>${esc(f.sp)}${f.dp ? " → " + esc(f.dp) : ""}</div></div>`).join("")}`;
+    const reload = (off = 0) => run(id, $("#hfq", m.el).value.trim(), $("#hfs", m.el).value, off);
+    $("#hfq", m.el).onkeydown = e => { if (e.key === "Enter") reload(); };
+    $("#hfs", m.el).onchange = () => reload();
+    $("#hfprev", m.el).onclick = () => reload(Math.max(0, offset - 100)); $("#hfnext", m.el).onclick = () => reload(offset + 100);
+    if ($("#hverify", m.el)) $("#hverify", m.el).onclick = () => verify(id);
+  }
+
+  async function verify(id) {
+    const box = $("#hvres", m.el), btn = $("#hverify", m.el); btn.disabled = true;
+    let jobs; try { jobs = (await api("/api/history/verify", { id })).jobs; } catch (e) { btn.disabled = false; box.innerHTML = `<div class="bad">${esc(e.message)}</div>`; return; }
+    const tick = async () => {
+      if (closed) return;
+      const j = await api(`/api/job?id=${jobs[0]}`).catch(() => null);
+      if (!j || j.error) { box.innerHTML = `<div class="bad">The check was lost. Try again.</div>`; btn.disabled = false; return; }
+      if (j.state === "done" || j.state === "failed" || j.state === "cancelled") {
+        const v = j.verify || {}, list = (t, a, n) => a?.length ? `<div class="muted" style="margin-top:6px">${t} (${n})</div><div class="miss">${a.map(esc).join("\n")}</div>` : "";
+        box.innerHTML = j.state !== "done" ? `<div class="bad">${esc((j.errors || [])[0] || j.state)}</div>`
+          : `<div class="${v.ok ? "ok" : "bad"}" style="margin:6px 0"><b>${v.ok ? `All ${v.checked.toLocaleString()} files are there and match the record.` : "Some files don't match the record."}</b>${v.size_only ? ` ${v.size_only} were checked by size only (the original copy wasn't content-checked).` : ""}</div>
+            ${list("Missing", v.missing, v.missing_n)}${list("Wrong size", v.size_differs, v.size_differs_n)}${list("Content differs", v.content_differs, v.content_differs_n)}${list("Couldn't be read", v.unreadable, v.unreadable_n)}
+            ${v.phone ? `<div style="margin-top:8px">On the phone now: ${v.phone.listed.toLocaleString()} files, <b>${v.phone.not_backed_up_n.toLocaleString()}</b> in no history${v.phone.unverified_n ? `, ${v.phone.unverified_n} only copied without a content check` : ""}.</div>${list("Not backed up", v.phone.not_backed_up, v.phone.not_backed_up_n)}` : ""}`;
+        btn.disabled = false; return;
+      }
+      const s = (j.sides || [])[0] || { done: 0, total: 0, speed: 0 };
+      box.innerHTML = `<div class="muted">${esc(j.state)}… ${human(s.done)} of ${human(s.total)}${s.speed ? " · " + human(s.speed) + "/s" : ""}</div><div class="bar${s.total ? "" : " ind"}"><i style="width:${s.total ? Math.min(100, s.done / s.total * 100).toFixed(1) : 0}%"></i></div>`;
+      poll = setTimeout(tick, 600);
+    };
+    tick();
+  }
+
+  async function find() {
+    const q = $("#hq", m.el).value.trim(), date = $("#hdate", m.el).value;
+    if (!q && !date) return list();
+    stop(); setBack(list);
+    let hits; try { hits = (await api(`/api/history/find?${qs({ q, date })}`)).hits; } catch (e) { return fail(e); }
+    body.innerHTML = !hits.length ? emptyHTML("Not in any history", "No copy on record contains that. It may never have been copied by this app, or the history for it isn't connected right now.")
+      : hits.map(h => `<div class="hhit"><div><b>${esc(h.source)}</b> · ${sizeOf(h.size)} · seen on ${esc(h.where)}${h.mtime ? ", modified " + when(h.mtime) : ""}</div>
+        ${h.copies.map(c => `<div class="c">${when(c.when)} · ${esc(c.state)} → ${esc(c.path || "")} · content checked: <b class="${c.verified ? "ok" : "bad"}">${c.verified ? "yes" : "no"}</b> · <a href="#" data-run="${esc(c.run)}" style="color:var(--accent)">run</a></div>`).join("")}
+        ${h.deleted ? `<div class="c bad">Deleted from the source on ${when(h.deleted.when)}</div>` : `<div class="c">Not recorded as deleted from the source.</div>`}</div>`).join("");
+    body.querySelectorAll("[data-run]").forEach(a => a.onclick = e => { e.preventDefault(); run(a.dataset.run); });
+  }
+
+  $("#hgo", m.el).onclick = find;
+  $("#hq", m.el).onkeydown = $("#hdate", m.el).onkeydown = e => { e.stopPropagation(); if (e.key === "Enter") find(); };
+  $("#hback", m.el).onclick = () => back();
+  $("#hclose", m.el).onclick = close;
+  m.scrim.onkeydown = e => { if (e.key === "Escape" && !e.target.closest("input, select")) close(); };
+  list();
+}
+
 // ------------------------------------------------------------------ context menu
 function menu(x, y, items) {
   document.querySelector(".menu")?.remove();
@@ -1638,7 +1769,7 @@ function agentJobs(jobs) {
     $(".s", el).textContent = [j.state, `${Math.floor(pct)}%`, j.total ? `${human(j.done)} of ${human(j.total)}` : "",
       j.speed && !j.sides?.length ? human(j.speed) + "/s" : "", j.kept ? `${j.kept} existing left alone` : "", j.renamed ? `${j.renamed} renamed for Windows` : "",
       j.chunks?.length > 1 ? `chunk ${Math.min(j.chunk_i + 1, j.chunks.length)} of ${j.chunks.length} (${j.chunks.map(human).join(", ")})` : "",
-      ...(j.sides || []).map((x, i) => `${i ? "copy" : "source"} read ${human(x.done)} of ${human(x.total)} at ${human(x.speed)}/s`), j.bad ? `${j.bad} not right` : "", ...j.errors].filter(Boolean).join(" · ");
+      ...(j.sides || []).map(x => `${x.side === "src" ? "source" : "copy"} read ${human(x.done)} of ${human(x.total)} at ${human(x.speed)}/s`), j.bad ? `${j.bad} not right` : "", ...j.errors].filter(Boolean).join(" · ");
     $(".btn", el).hidden = j.finished;
     // a panel job that leaves the server list keeps its card while its result is only put aside
     $(".show", el).hidden = !document.querySelector(`.scrim[style*="none"] .dlg.prog[data-finished][data-job="${j.id}"]`);
@@ -1667,6 +1798,7 @@ $("#vdetails").onclick = () => setView("details"); $("#vicons").onclick = () => 
 function togglePreview() { S.preview = !S.preview; localSet("preview", S.preview ? "1" : "0"); $("#main").classList.toggle("nopreview", !S.preview); updatePreview(); }
 $("#main").classList.toggle("nopreview", !S.preview);
 $("#pvtoggle").onclick = togglePreview;
+$("#histbtn").onclick = history;
 
 async function refreshStatus() {
   try {

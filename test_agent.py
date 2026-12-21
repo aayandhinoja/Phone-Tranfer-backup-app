@@ -7,9 +7,11 @@ import json, os, shutil, subprocess, sys, tempfile, threading, time, urllib.erro
 
 TMP = tempfile.mkdtemp(prefix="pt_agent_test_")
 os.environ.setdefault("PHONE_TRANSFER_STATE", os.path.join(TMP, "agent.json"))   # never the real app's file
+import history
 import phone_transfer as pt
 
 pt.phone_status = lambda: {"state": "none"}   # keeps adb and the phone out of it
+pt.drives = lambda: []                         # and the real drives' history folders out of the lookups
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -85,7 +87,11 @@ def chunks_disk_and_names():
             return 0, ""
         return 0, "\n".join(f"{pt.hashlib.sha256(d).hexdigest()}  {root}/{r}" for r, d in phone.items() if pt.q(f"{root}/{r}") in args[2])
     try:
-        pt.file_map = lambda loc, p: {r: len(d) for r, d in phone.items()} if loc == "phone" else real["file_map"](loc, p)
+        def fake_map(loc, p, mtimes=None):
+            if loc != "phone": return real["file_map"](loc, p, mtimes)
+            if mtimes is not None: mtimes.update({r: 1700000000 for r in phone})
+            return {r: len(d) for r, d in phone.items()}
+        pt.file_map = fake_map
         pt.is_dir = lambda loc, p: p == root if loc == "phone" else real["is_dir"](loc, p)
         pt.exists = lambda loc, p: True if loc == "phone" else real["exists"](loc, p)
         pt.run_procs, pt.phone_hash_algo = fake_run, lambda: "sha256"
@@ -99,10 +105,106 @@ def chunks_disk_and_names():
             assert res["skipped"] == (0 if attempt == 1 else len(phone)), res
         for r, d in phone.items():
             with open(os.path.join(TMP, "from_phone", "Docs", *names[r].split("/")), "rb") as f: assert f.read() == d, r
+        # the receipt of the first run records every name, its hash, and the rename
+        m = history.runs([pt.HIST_DIR])[-1]
+        rows = {ln["r"]: ln for ln in history.lines(m)}
+        assert len(rows) == len(phone) and rows["a."]["d"] == names["a."] and rows["a."]["h"] == pt.hashlib.sha256(b"one").hexdigest()
+        assert all(ln["v"] == 1 and ln["st"] == "copied" and ln["m"] == 1700000000 for ln in rows.values()), rows
+        assert m["counts"]["renamed"] == 3 and m["src_label"] == "/sdcard/Docs" or m["src_label"] == "Phone"
     finally:
         for k, v in real.items(): setattr(pt, k, v)
     pt.JOBS.clear(); pt.LOG.clear(); pt.AGENT.update(seq=0, read=0)
     print("Windows names: ok")
+
+
+def history_checks(base):
+    root = os.path.join(TMP, "h")
+    src, dst = os.path.join(root, "Phone", "Camera"), os.path.join(root, "Backup")
+    for n, text in (("IMG_0001.jpg", "one"), ("IMG_0002.jpg", "two2"), ("sub/IMG_0003.jpg", "three33")): put(os.path.join(src, n), text * 400)
+    os.makedirs(dst)
+    code, out = cli("copy", src, dst, "--chunks", "2", "--wait")
+    assert code == 0, out
+    run = cli("history")[1]["runs"][0]
+    rid = run["id"]
+    assert run["files"] == 3 and run["result"]["ok"] and run["result"]["checked"] and len(run["chunks"]) == 2 and run["counts"] == {"copied": 3}, run
+
+    # the receipt is in the app's folder and travels with the backup; every file has its hash and was checked
+    for d in (pt.HIST_DIR, os.path.join(dst, history.DIR_NAME)):
+        assert os.path.exists(os.path.join(d, rid + ".run.json")) and os.path.exists(os.path.join(d, "index.json")), d
+        m = history.runs([d])[0]
+        rows = list(history.lines(m))
+        assert len(rows) == 3 and all(len(ln["h"]) == 64 and ln["v"] == 1 for ln in rows)
+        assert not [f for f in os.listdir(d) if f.endswith(".tmp")]
+    text = cli("history", rid, "--files")[1]
+    assert len(text["rows"]) == 3 and text["run"]["events"] and text["total"] == 3
+    assert len(cli("history", rid, "--q", "0002", "--files")[1]["rows"]) == 1
+
+    # where is it?
+    hit = cli("find", "IMG_0002")[1]["hits"]
+    assert len(hit) == 1 and hit[0]["copies"][0]["verified"] and hit[0]["deleted"] is None and hit[0]["copies"][0]["path"].endswith("IMG_0002.jpg")
+    sha = hit[0]["sha256"][:12]
+    assert cli("find", sha)[1]["hits"][0]["source"] == hit[0]["source"]
+    today = time.strftime("%Y-%m-%d")
+    assert cli("find", "IMG_0003", "--date", today)[1]["hits"] and not cli("find", "IMG_0003", "--date", "1999-01-01")[1]["hits"]
+    assert cli("find", "no_such_photo")[0] == 1
+
+    # verify: clean, then one file deleted and one changed (same size) on the backup
+    code, out = cli("verify", rid)
+    assert code == 0 and pt.JOBS[out["jobs"][0]]["verify"]["ok"], out
+    assert history.runs([pt.HIST_DIR])[0]["last_verify"]["ok"]
+    gone, changed = (os.path.realpath(os.path.join(dst, "Camera", n)) for n in ("IMG_0001.jpg", "IMG_0002.jpg"))   # long names, as recorded
+    os.remove(gone)
+    with open(changed, "w") as f: f.write("X" * 1600)
+    code, out = cli("verify", dst)   # by folder this time
+    v = pt.JOBS[out["jobs"][0]]["verify"]
+    assert code == 1 and not v["ok"] and v["missing"] == [gone] and v["content_differs"] == [changed], v
+    assert history.runs([pt.HIST_DIR])[0]["last_verify"]["ok"] is False
+    with open(gone, "w") as f: f.write("one" * 400)
+    with open(changed, "w") as f: f.write("two2" * 400)
+
+    # deletion log: refuses a file with no verified copy, records the verified ones, never deletes
+    listing = os.path.join(root, "deleted.txt")
+    verified = [os.path.join(src, "IMG_0001.jpg"), os.path.join(src, "sub", "IMG_0003.jpg")]
+    put(listing, "\n".join(verified + [os.path.join(src, "IMG_9999.jpg")]))
+    code, out = cli("record-deletion", "--source", src, "--list", listing)
+    assert code == 1 and not out["recorded"] and out["unverified"] == [os.path.realpath(os.path.join(src, "IMG_9999.jpg"))], out
+    assert not [m for m in history.runs([pt.HIST_DIR]) if m["kind"] == "deletion"]
+    put(listing, "\n".join(verified))
+    code, out = cli("record-deletion", "--source", src, "--list", listing)
+    assert code == 0 and out["recorded"] and all(os.path.exists(p) for p in verified), out
+    assert os.path.exists(os.path.join(dst, history.DIR_NAME, out["id"] + ".run.json"))   # travels with the backup too
+    h = cli("find", "IMG_0001")[1]["hits"][0]
+    assert h["deleted"] and h["deleted"]["run"] == out["id"] and not cli("find", "IMG_0002")[1]["hits"][0]["deleted"]
+    assert http(base + "/api/history/verify", "wrong", {"id": rid})[0] == 403
+    print("history: ok")
+
+    # a drive that can't take the receipt (unplugged mid-copy) doesn't fail the copy; the app's copy is complete
+    bad_dst = os.path.join(root, "Unplugged")
+    os.makedirs(bad_dst)
+    put(os.path.join(bad_dst, history.DIR_NAME), "this blocks the folder, like a missing drive would")
+    code, out = cli("copy", src, bad_dst, "--wait")
+    assert code == 0, out
+    m = history.runs([pt.HIST_DIR])[0]
+    assert m["drive_copy"] is False and m["warnings"] and sum(1 for _ in history.lines(m)) == 3 and m["result"]["ok"], m
+    print("drive unplugged: ok")
+
+    # the laptop manifest becomes a run (this is a temp copy of its shape, not the real file)
+    laptop = os.path.join(root, "Laptop")
+    manifest = []
+    for i, (name, ok) in enumerate((("a.txt", True), ("b.txt", True), ("c.txt", False))):
+        put(os.path.join(laptop, "orig", name), f"file {i}"); put(os.path.join(laptop, "copy", name), f"file {i}")
+        h = pt.hashlib.sha256(f"file {i}".encode()).hexdigest()
+        manifest.append(dict(group="Docs", original=os.path.join(laptop, "orig", name), copy=os.path.join(laptop, "copy", name),
+                             size=6, sha256=h, copy_sha256=h if ok else "0" * 64, match=ok))
+    mf = os.path.join(root, "fingerprints.json")
+    with open(mf, "w") as f: json.dump(manifest, f)
+    code, out = cli("import-fingerprints", mf)
+    assert code == 0 and out["files"] == 3 and out["counts"] == {"copied": 2, "failed": 1}, out
+    assert cli("find", "b.txt")[1]["hits"][0]["copies"][0]["verified"] is True
+    assert cli("find", "c.txt")[1]["hits"][0]["copies"][0]["verified"] is False
+    assert cli("verify", out["id"])[0] == 0
+    assert any(r["id"] == out["id"] for r in cli("history")[1]["runs"])
+    print("import: ok")
 
 
 def main():
@@ -158,6 +260,8 @@ def main():
     status, raw = http(base + "/api/plan", pt.TOKEN, {"src_loc": "pc", "paths": [big], "dst_loc": "pc", "dst": os.path.join(TMP, "dst3"), "chunk_gb": 4000 / 1024 ** 3})
     assert status == 200 and json.loads(raw)["chunks"] == [4000, 2000], raw
     assert http(base + "/api/plan", pt.AGENT_TOKEN, {})[0] == 403
+
+    history_checks(base)
 
     assert cli("ls", src)[1]["rows"] and cli("breakdown", src)[1]["rows"]
     assert cli("status")[1]["window"] is False
