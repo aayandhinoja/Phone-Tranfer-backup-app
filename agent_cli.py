@@ -1,0 +1,231 @@
+"""Drive the Phone Transfer window from a shell. What you do here is acted out on screen.
+
+  python agent_cli.py status
+  python agent_cli.py ls phone:DCIM
+  python agent_cli.py breakdown "D:\\Photos"
+  python agent_cli.py open phone:DCIM/Camera
+  python agent_cli.py select phone:DCIM Camera Screenshots
+  python agent_cli.py copy phone:DCIM/Camera "E:\\Phone Backup" --chunk-gb 10 --wait
+  python agent_cli.py watch [JOB]          (alias: wait)
+  python agent_cli.py cancel JOB
+  python agent_cli.py say "Camera is copied"
+  python agent_cli.py inbox [--all]
+
+Phone paths are written phone:DCIM/Camera (phone: alone is the phone's storage); "home" is This PC.
+Add --json for machine-readable output. copy never writes over a file that is already at the destination.
+There is deliberately no delete, move or rename."""
+import argparse, json, os, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+STATE_FILE = os.environ.get("PHONE_TRANSFER_STATE") or os.path.join(
+    os.environ.get("LOCALAPPDATA") or tempfile.gettempdir(), "PhoneTransfer", "agent.json")
+_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))   # localhost, never through a proxy
+
+
+class Fail(Exception):
+    pass
+
+
+def call(state, route, body=None, timeout=180, **query):
+    url = f"http://127.0.0.1:{state['port']}{route}"
+    if query: url += "?" + urllib.parse.urlencode(query)
+    req = urllib.request.Request(url, None if body is None else json.dumps(body).encode(),
+                                 {"X-Token": state["token"], "Content-Type": "application/json"})
+    try:
+        with _opener.open(req, timeout=timeout) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        try: msg = json.load(e)
+        except ValueError: msg = {}
+        raise Fail(msg.get("message") or msg.get("error") or str(e))
+
+
+def running():
+    """The live app's {port, token}, or None (a leftover file from a killed app doesn't answer)."""
+    try:
+        with open(STATE_FILE, encoding="utf-8") as f:
+            state = json.load(f)
+        call(state, "/api/agent/state", timeout=5)
+        return state
+    except (OSError, ValueError, KeyError, Fail):
+        return None
+
+
+def connect(start=True):
+    state = running()
+    if state: return state
+    if not start: raise Fail("Phone Transfer isn't running.")
+    exe = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    subprocess.Popen([exe if os.path.exists(exe) else sys.executable, os.path.join(HERE, "phone_transfer.py")],
+                     cwd=HERE, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     creationflags=0x00000008 | 0x00000200)   # detached: outlives this shell
+    for _ in range(60):   # wait for the window too, so the first action is visible
+        time.sleep(0.5)
+        state = running()
+        if state and call(state, "/api/agent/state")["window"]: return state
+    if state: return state
+    raise Fail("Started Phone Transfer but it didn't come up.")
+
+
+def parse(p):
+    """'phone:DCIM' -> ('phone', '/sdcard/DCIM'); a PC path -> ('pc', absolute); 'home' -> This PC."""
+    if p.lower() == "home": return "home", ""
+    if p.lower().startswith("phone:"):
+        rest = p[6:].replace("\\", "/").strip("/")
+        if rest == "sdcard" or rest.startswith("sdcard/"): rest = rest[7:]
+        if ".." in rest.split("/"): raise Fail("'..' isn't allowed in phone paths.")
+        return "phone", "/sdcard" + ("/" + rest if rest else "")
+    if len(p) == 2 and p[1] == ":": p += "\\"
+    p = os.path.abspath(p)
+    return "pc", os.path.realpath(p) if "~" in p else p   # the window shows long names, not AAYU2_~1
+
+
+def split(loc, path):
+    """(parent, name) of a copy source."""
+    if loc == "phone":
+        parent, _, name = path.rpartition("/")
+        if path == "/sdcard": name = ""
+    else:
+        parent, name = os.path.split(path.rstrip("\\"))
+    if loc == "home" or not name: raise Fail("Name a folder or file, not a whole drive or phone.")
+    return parent, name
+
+
+def human(n):
+    for u in ("bytes", "KB", "MB", "GB"):
+        if n < 1024: return f"{n:.0f} {u}" if u == "bytes" else f"{n:.1f} {u}"
+        n /= 1024
+    return f"{n:.2f} TB"
+
+
+def job_line(j):
+    pct = 100 * j["done"] / j["total"] if j["total"] else (100 if j["state"] == "done" else 0)
+    s = f"{j['id']}  {j['state']:<17} {pct:3.0f}%  {human(j['done'])} of {human(j['total'])}"
+    if j["speed"]: s += f"  {human(j['speed'])}/s"
+    s += f"  {j['name']} -> {j['dst']}  (by {j['by']})"
+    if j["kept"]: s += f"  [{j['kept']} existing files left alone]"
+    if j["bad"]: s += f"  [{j['bad']} files not right]"
+    if j["errors"]: s += "  errors: " + " | ".join(j["errors"])
+    return s
+
+
+def watch(state, jid, every=2.0):
+    """Print progress until the job (or every job active now) has finished. Returns the last summaries."""
+    wanted, last = {jid} if jid else None, ""
+    while True:
+        jobs = call(state, "/api/agent/state")["jobs"]
+        if wanted is None: wanted = {j["id"] for j in jobs if not j["finished"]}
+        mine = [j for j in jobs if j["id"] in wanted]
+        if jid and not mine: raise Fail("No such job (finished jobs are forgotten after 10 minutes).")
+        lines = "\n".join(map(job_line, mine))
+        if lines and lines != last: print(lines, file=sys.stderr, flush=True); last = lines
+        if all(j["finished"] for j in mine): return mine
+        time.sleep(every)
+
+
+def succeeded(j):
+    return j["state"] == "done" and not j["bad"] and not j["kept"]
+
+
+def run(a):
+    state = connect(not a.no_start)
+    if a.cmd == "status":
+        s = call(state, "/api/agent/state")
+        s["phone"] = call(state, "/api/status")["phone"]
+        v = s["view"]
+        text = [f"window: {'open' if s['window'] else 'closed'}{' (assistant paused by user)' if s['paused'] else ''}",
+                f"phone: {s['phone']['state']} {s['phone'].get('name', '')}".rstrip(),
+                "view: " + (f"{v['loc']} {v['path']}  selected: {', '.join(v['sel']) or 'nothing'}" if v else "-"),
+                f"unread from user: {s['unread']}"] + ([job_line(j) for j in s["jobs"]] or ["no jobs"])
+        return s, "\n".join(text), 0
+    if a.cmd in ("ls", "breakdown"):
+        loc, path = parse(a.path)
+        if loc == "home": raise Fail("Give a phone: or PC folder.")
+        if a.cmd == "ls":
+            rows = sorted(call(state, "/api/list", loc=loc, path=path)["rows"], key=lambda r: (not r["dir"], r["name"].lower()))
+            return {"rows": rows}, "\n".join(f"{'<dir>' if r['dir'] else human(r['size']):>10}  {r['name']}" for r in rows) or "(empty)", 0
+        if loc == "phone":
+            out = call(state, "/api/agent/du", path=path, timeout=900)
+        else:
+            if not os.path.isdir(path): raise Fail("Not a folder: " + path)
+            bid = call(state, "/api/breakdown", {"path": path})["id"]
+            while True:
+                out = call(state, "/api/breakdown", id=bid)
+                if out.get("done") or out.get("error"): break
+                time.sleep(0.5)
+            call(state, "/api/breakdown_stop", {"id": bid})
+            if out.get("error"): raise Fail(out["error"])
+            out = {"rows": [{"name": k["name"], "bytes": k["bytes"]} for k in out["kids"]], "unreadable": out["denied"]}
+        return out, "\n".join(f"{human(r['bytes']):>10}  {r['name']}" for r in out["rows"]) or "(empty)", 0
+    if a.cmd == "inbox":
+        out = call(state, "/api/agent/inbox", **({"all": 1} if a.all else {}))
+        return out, "\n".join(f"{time.strftime('%H:%M:%S', time.localtime(m['t']))} {m['who']}: {m['text']}"
+                              for m in out["messages"]) or "(nothing new)", 0
+    if a.cmd in ("watch", "wait"):
+        jobs = watch(state, a.job)
+        return {"jobs": jobs}, "\n".join(map(job_line, jobs)) or "no active jobs", 0 if all(map(succeeded, jobs)) else 1
+
+    if a.cmd == "say":
+        body = {"action": "say", "text": " ".join(a.text)}
+    elif a.cmd == "cancel":
+        body = {"action": "cancel", "id": a.job}
+    elif a.cmd in ("open", "select"):
+        loc, path = parse(a.path)
+        body = {"action": a.cmd, "loc": loc, "path": path}
+        if a.cmd == "select": body["names"] = a.names
+    else:
+        *sources, dest = a.paths
+        if not sources: raise Fail("copy needs at least one source and a destination.")
+        parts = []
+        for s in sources:
+            loc, path = parse(s)
+            parts.append((loc, *split(loc, path)))
+        if len({(l, p) for l, p, _ in parts}) != 1:
+            raise Fail("All sources must be in the same folder (like a selection in the window). Run one copy per folder.")
+        dst_loc, dst = parse(dest)
+        if dst_loc == "home": raise Fail("Pick a destination folder.")
+        body = {"action": "copy", "loc": parts[0][0], "path": parts[0][1], "names": [n for _, _, n in parts],
+                "dst_loc": dst_loc, "dst": dst, "chunk_gb": a.chunk_gb, "check": not a.no_check}
+    out = call(state, "/api/agent/do", body)
+    if not out["ok"]:
+        return out, "not done: " + out.get("why", ""), 1
+    text = "ok" + ("" if out.get("shown") else " (no window open, nothing shown)")
+    if out.get("job"):
+        text += f"  job {out['job']}"
+        if a.wait:
+            out["jobs"] = watch(state, out["job"])
+            return out, text + "\n" + "\n".join(map(job_line, out["jobs"])), 0 if all(map(succeeded, out["jobs"])) else 1
+    return out, text, 0
+
+
+def main(argv=None):
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    common.add_argument("--no-start", action="store_true", default=argparse.SUPPRESS)
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, parents=[common])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    add = lambda name: sub.add_parser(name, parents=[common])
+    add("status")
+    for n in ("ls", "breakdown", "open"): add(n).add_argument("path")
+    s = add("select"); s.add_argument("path", help="folder"); s.add_argument("names", nargs="+")
+    c = add("copy"); c.add_argument("paths", nargs="+", help="SOURCE... DESTINATION_FOLDER")
+    c.add_argument("--chunk-gb", type=int, default=0, choices=[0, 1, 5, 10, 20, 50])
+    c.add_argument("--no-check", action="store_true", help="skip comparing file contents afterwards")
+    c.add_argument("--wait", action="store_true")
+    for n in ("watch", "wait"): add(n).add_argument("job", nargs="?")
+    add("cancel").add_argument("job")
+    add("say").add_argument("text", nargs="+")
+    add("inbox").add_argument("--all", action="store_true")
+    a = ap.parse_args(argv)
+    a.json, a.no_start = getattr(a, "json", False), getattr(a, "no_start", False)
+    for stream in (sys.stdout, sys.stderr): stream.reconfigure(errors="replace")   # phone names can be any Unicode
+    try:
+        out, text, code = run(a)
+    except (Fail, OSError) as e:
+        out, text, code = {"ok": False, "why": str(e)}, "error: " + str(e), 1
+    print(json.dumps(out) if a.json else text)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -25,7 +25,7 @@
 * { box-sizing: border-box; }
 html, body { height: 100%; margin: 0; }
 body { background: var(--bg); color: var(--text); font: 12.5px/1.4 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
-       display: grid; grid-template-rows: auto auto 1fr auto; overflow: hidden; user-select: none; }
+       display: grid; grid-template-rows: auto auto 1fr auto; grid-template-columns: minmax(0, 1fr); overflow: hidden; user-select: none; }
 button { font: inherit; color: inherit; background: none; border: 0; cursor: default; }
 button:focus-visible, [tabindex]:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: 4px; }
 svg.ic { width: 16px; height: 16px; flex: none; }
@@ -248,8 +248,46 @@ select { background: var(--field); color: var(--text); border: 1px solid var(--l
 .toast { position: fixed; left: 50%; bottom: 44px; transform: translateX(-50%); z-index: 60; background: var(--bar); border: 1px solid var(--line2);
          border-radius: 6px; padding: 10px 16px; box-shadow: var(--shadow); display: flex; gap: 10px; align-items: center; animation: rise .16s; }
 .toast.bad { border-color: var(--bad); }
+/* ---------- agent mode: the assistant's panel, cursor and "working" glow */
+.agentpane { display: none; flex-direction: column; min-height: 0; border-left: 1px solid var(--line); background: var(--bg); grid-column: 4; }
+.tree { grid-column: 1; } .list { grid-column: 2; } .preview { grid-column: 3; }
+main.agent { grid-template-columns: 236px minmax(0, 1fr) 300px 290px; }
+main.agent.nopreview { grid-template-columns: 236px minmax(0, 1fr) 0 290px; }
+@media (max-width: 1500px) { main.agent { grid-template-columns: 236px minmax(0, 1fr) 0 290px; } main.agent .preview { display: none; } }
+main.agent .agentpane { display: flex; }
+.agentpane h3 { font-size: 13px; font-weight: 600; margin: 0; padding: 10px 12px 6px; }
+#agjobs { flex: none; max-height: 45%; overflow: auto; padding: 0 12px; }
+.agjob { padding: 8px 0; border-bottom: 1px solid var(--line); display: grid; gap: 4px; }
+.agjob .t { word-break: break-word; }
+.agjob .s { color: var(--faint); font-size: 12px; user-select: text; word-break: break-word; }
+.agjob .btn { justify-self: start; height: 26px; min-width: 0; font-size: 12px; }
+#agfeed { flex: 1; overflow: auto; padding: 8px 12px; display: flex; flex-direction: column; gap: 8px; user-select: text; }
+.agmsg { color: var(--dim); word-break: break-word; }
+.agmsg b { color: var(--faint); font-weight: 400; font-size: 11.5px; display: block; }
+.agmsg.say, .agmsg.note { background: var(--pane); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; color: var(--text); }
+.agmsg.fail { color: var(--bad); }
+#agform { display: flex; gap: 6px; padding: 8px 12px; border-top: 1px solid var(--line); }
+#agnote { flex: 1; min-width: 0; height: 30px; background: var(--field); color: var(--text); border: 1px solid var(--line2); border-radius: 4px; font: inherit; padding: 0 8px; }
+#agform .btn { min-width: 0; padding: 0 12px; height: 30px; }
+#agbtn.unread::after { content: ""; width: 7px; height: 7px; border-radius: 50%; background: #5be0c0; }
+#agglow, #agbox, #agcur, #agrip, #agbar { position: fixed; display: none; }
+#agglow { inset: 0; z-index: 90; pointer-events: none; box-shadow: inset 0 0 22px 3px rgba(91,224,192,.55); animation: agbreathe 2.4s ease-in-out infinite; }
+@keyframes agbreathe { 50% { opacity: .45; } }
+#agbox { z-index: 91; pointer-events: none; border: 2px solid #5be0c0; border-radius: 6px; box-shadow: 0 0 12px rgba(91,224,192,.6); transition: all .45s cubic-bezier(.3,.8,.3,1); }
+#agrip { z-index: 92; pointer-events: none; width: 36px; height: 36px; margin: -18px 0 0 -18px; border-radius: 50%; border: 2px solid #5be0c0; }
+#agrip.go { display: block; animation: agripple .45s ease-out forwards; }
+@keyframes agripple { from { transform: scale(.3); opacity: 1; } to { transform: scale(1.5); opacity: 0; } }
+#agcur { left: 0; top: 0; z-index: 93; pointer-events: none; transition: transform .55s cubic-bezier(.3,.8,.3,1); }
+#agcur svg { display: block; width: 22px; height: 22px; filter: drop-shadow(0 0 6px rgba(91,224,192,.9)); }
+#agcur span { position: absolute; left: 18px; top: 18px; white-space: nowrap; max-width: 320px; overflow: hidden; text-overflow: ellipsis;
+              background: #5be0c0; color: #061412; font-weight: 600; border-radius: 10px; padding: 3px 10px; }
+#agcur.flip span { left: auto; right: 6px; }
+#agbar { z-index: 95; left: 50%; bottom: 96px; transform: translateX(-50%); align-items: center; gap: 10px; padding: 5px 6px 5px 14px; border-radius: 20px;
+         background: var(--bar); border: 1px solid #5be0c0; box-shadow: var(--shadow); white-space: nowrap; }
+#agbar .btn { height: 26px; min-width: 0; padding: 0 12px; border-radius: 13px; }
+
 @media (prefers-reduced-motion: reduce) { *, *::before { animation: none !important; transition: none !important; } }
-@media (max-width: 900px) { main { grid-template-columns: 0 1fr 0; } .tree, .preview { display: none; } .search { width: 140px; } }
+@media (max-width: 900px) { main { grid-template-columns: 0 1fr 0; } .tree, .preview { display: none; } .search { width: 140px; } main.agent, main.agent.nopreview { grid-template-columns: 0 1fr 0 260px; } }
 </style>
 </head>
 <body>
@@ -273,11 +311,17 @@ select { background: var(--field); color: var(--text); border: 1px solid var(--l
   <div class="grow"></div>
   <div class="pill" id="pill"><span class="dot"></span><span id="pilltext">Looking for your phone…</span></div>
   <button class="b" id="pvtoggle" title="Preview pane (Alt+P)"><svg class="ic" viewBox="0 0 16 16"><rect x="1.5" y="2.5" width="13" height="11" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M10 2.5v11" stroke="currentColor" stroke-width="1.2"/></svg>Preview</button>
+  <button class="b" id="agbtn" title="Assistant panel: what it is doing, and every copy"><svg class="ic" viewBox="0 0 16 16"><path d="M3 2.5 13 7.6l-4.3 1.1L7 13z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>Assistant</button>
 </div>
 <main id="main">
   <nav class="tree" id="tree" aria-label="Navigation pane"></nav>
   <section class="list" id="list" tabindex="0" aria-label="Files"></section>
   <aside class="preview" id="preview"></aside>
+  <aside class="agentpane" id="agentpane" aria-label="Assistant">
+    <h3>Copies</h3><div id="agjobs"><div class="muted" id="agnone" style="color:var(--faint)">None right now.</div></div>
+    <h3>Activity</h3><div id="agfeed" role="log" aria-live="polite"></div>
+    <form id="agform"><input id="agnote" placeholder="Send a note to the assistant" aria-label="Note to the assistant" autocomplete="off"><button class="btn">Send</button></form>
+  </aside>
 </main>
 <footer class="status">
   <span id="count"></span><span id="selinfo"></span><span class="grow"></span>
@@ -285,6 +329,9 @@ select { background: var(--field); color: var(--text); border: 1px solid var(--l
   <button class="vbtn" id="vicons" title="Large icons"><svg class="ic" viewBox="0 0 16 16"><rect x="2" y="2" width="5" height="5" rx="1" fill="none" stroke="currentColor" stroke-width="1.2"/><rect x="9" y="2" width="5" height="5" rx="1" fill="none" stroke="currentColor" stroke-width="1.2"/><rect x="2" y="9" width="5" height="5" rx="1" fill="none" stroke="currentColor" stroke-width="1.2"/><rect x="9" y="9" width="5" height="5" rx="1" fill="none" stroke="currentColor" stroke-width="1.2"/></svg></button>
 </footer>
 <div class="mini" id="mini"></div>
+<div id="agglow"></div><div id="agbox"></div><div id="agrip"></div>
+<div id="agcur" aria-hidden="true"><svg viewBox="0 0 22 22"><path d="M3 2l16 8.2-6.8 1.7L9.4 19z" fill="#5be0c0" stroke="#061412" stroke-width="1.2" stroke-linejoin="round"/></svg><span></span></div>
+<div id="agbar" role="status"><b></b><button class="btn" id="agpause">Pause</button><button class="btn" id="agstop">Stop</button></div>
 
 <script>
 "use strict";
@@ -410,7 +457,7 @@ async function navigate(loc, path, { record = true, keepSel = null } = {}) {
   $("#search").value = ""; $("#search").placeholder = "Search " + titleOf(loc, path);
   document.title = titleOf(loc, path) + " - Phone Transfer";
   renderCrumbs(); renderTree(); updateNavButtons();
-  await load();
+  await (S.nav = load());
 }
 async function load() {
   const seq = ++S.loadSeq;
@@ -847,7 +894,9 @@ async function copyTo() {
       </div></div>
     <div class="ft"><button class="btn" id="pnew">New folder</button><span style="flex:1"></span>
       <button class="btn go" id="pgo">Copy here</button><button class="btn" id="pcancel">Cancel</button></div>`, "copy");
-  const draw = async () => {
+  S.pick = () => pick; S.setPick = to => { pick = to; draw(); };
+  const draw = () => (S.drawing = drawNow());
+  const drawNow = async () => {
     renderCrumbs($("#pcrumbs", m.el), pick.loc, pick.path, (l, p) => { pick = { loc: l, path: p }; draw(); });
     renderTree($("#ptree", m.el), (l, p) => { pick = { loc: l, path: p }; draw(); }, pick);
     const go = $("#pgo", m.el), lst = $("#plist", m.el);
@@ -864,7 +913,7 @@ async function copyTo() {
       const opts = [...(phoneOK() ? [{ label: phoneName(), loc: "phone", path: PHONE_ROOT, icon: ICON.phone, sub: `${human(st.phone.free)} free` }] : []),
         ...st.drives.map(d => ({ label: d.label, loc: "pc", path: d.path, icon: d.system ? ICON.windrive : ICON.drive, sub: `${human(d.free)} free of ${human(d.total)}` })),
         ...st.folders.map(f => ({ label: f.name, loc: "pc", path: f.path, icon: ICON[f.name.toLowerCase()] || ICON.folder, sub: "" }))];
-      lst.innerHTML = opts.map((o, i) => `<div class="row cols" data-o="${i}" style="grid-template-columns:1fr 200px"><div>${o.icon}<span>${esc(o.label)}</span></div><div>${esc(o.sub)}</div></div>`).join("");
+      lst.innerHTML = opts.map((o, i) => `<div class="row cols" data-o="${i}" data-loc="${o.loc}" data-path="${esc(o.path)}" style="grid-template-columns:1fr 200px"><div>${o.icon}<span>${esc(o.label)}</span></div><div>${esc(o.sub)}</div></div>`).join("");
       lst.querySelectorAll("[data-o]").forEach(el => el.onclick = () => { const o = opts[+el.dataset.o]; pick = { loc: o.loc, path: o.path }; draw(); });
       return;
     }
@@ -872,7 +921,7 @@ async function copyTo() {
     try {
       const j = await api(`/api/list?${qs({ loc: pick.loc, path: pick.path })}`);
       const dirs = j.rows.filter(r => r.dir).sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
-      lst.innerHTML = dirs.length ? dirs.map((r, i) => `<div class="row cols" data-d="${i}" style="grid-template-columns:1fr 150px"><div>${ICON.folder}<span>${esc(r.name)}</span></div><div>${fmtDate(r.mtime)}</div></div>`).join("")
+      lst.innerHTML = dirs.length ? dirs.map((r, i) => `<div class="row cols" data-d="${i}" data-name="${esc(r.name)}" style="grid-template-columns:1fr 150px"><div>${ICON.folder}<span>${esc(r.name)}</span></div><div>${fmtDate(r.mtime)}</div></div>`).join("")
         : `<div class="empty"><b>No folders here</b>Press Copy here to copy into this folder, or make a new one.</div>`;
       lst.querySelectorAll("[data-d]").forEach(el => el.ondblclick = el.onclick = () => { pick = { loc: pick.loc, path: join(pick.loc, pick.path, dirs[+el.dataset.d].name) }; draw(); });
     } catch (e) { lst.innerHTML = `<div class="empty"><b>Can't open this folder</b>${esc(e.message)}</div>`; }
@@ -907,11 +956,12 @@ async function runBackup(src, dst, chunk, jobId, opts = {}) {
   const n = src.items.length;
   const what = (n === 1 ? src.items[0].name : `${n.toLocaleString()} items`) + (opts.label ? ` (${opts.label})` : "");
   const dstTitle = opts.title || titleOf(dst.loc, dst.path);
+  const agent = S.agentCopy; S.agentCopy = null;   // set when the assistant pressed "Copy here"
   let job;
   if (jobId) job = { id: jobId };
   else {
-    try { job = await api("/api/backup", { src_loc: src.loc, paths: src.items.map(i => i.full), dst_loc: dst.loc, dst: dst.path, chunk_gb: chunk, dst_title: dstTitle }); }
-    catch (e) { toast("Couldn't start the copy: " + e.message, true); return null; }
+    try { job = await api("/api/backup", { src_loc: src.loc, paths: src.items.map(i => i.full), dst_loc: dst.loc, dst: dst.path, chunk_gb: chunk, dst_title: dstTitle, ...(agent ? { agent: { check: agent.check } } : {}) }); }
+    catch (e) { toast("Couldn't start the copy: " + e.message, true); agent?.started(null); return null; }
   }
   let settle; const finished = new Promise(r => settle = r);
   const m = modal(`<div class="bd"><h2>Copying ${esc(what)} to ${esc(dstTitle)}</h2>
@@ -921,6 +971,7 @@ async function runBackup(src, dst, chunk, jobId, opts = {}) {
       <div class="chunks" id="bchunks"></div>
       <div class="kv" style="margin-top:14px;grid-template-columns:110px 1fr" id="bkv"></div></div>
     <div class="ft"><button class="btn" id="bhide">Hide</button><span style="flex:1"></span><button class="btn" id="bcancel">Cancel</button></div>`, "prog");
+  if (agent) { m.el.dataset.job = job.id; agent.started(job.id); }
   let hidden = false, cancelled = false;
   $("#bhide", m.el).onclick = () => { hidden = true; m.scrim.style.display = "none"; $("#mini").classList.add("show"); };
   $("#mini").onclick = () => { hidden = false; m.scrim.style.display = ""; $("#mini").classList.remove("show"); };
@@ -985,6 +1036,7 @@ async function runBackup(src, dst, chunk, jobId, opts = {}) {
         <div>${human(j.done)} of ${human(j.total)} was copied. Run the same copy again to carry on: files that are already there are skipped.</div></div></div>`;
     else body = `<div class="result"><div class="badge bad">!</div><div><h2 style="margin:0 0 6px">${missN ? `${missN.toLocaleString()} file${missN === 1 ? " didn't" : "s didn't"} copy` : "The copy didn't finish"}</h2>
         <div>${missN ? `These aren't at the destination, or their size or contents don't match.${corrN ? " Files marked <b>changed</b> were copied again but still differ from the source, so the drive or cable may be unreliable." : ""} Press <b>Copy missing files</b> to try them again.` : esc((j.errors || [])[0] || "Something went wrong.")}</div>
+        ${j.kept ? `<div style="margin-top:6px">${j.kept.toLocaleString()} file(s) already at the destination differ and were left alone. <b>Copy missing files</b> replaces them.</div>` : ""}
         ${missing.length || wrong.length || corrupt.length ? `<div class="miss">${[...missing.map(x => "missing  " + x), ...wrong.map(x => "size off " + x), ...corrupt.map(x => "changed  " + x)].map(esc).join("\n")}</div>` : ""}</div></div>`;
     m.el.innerHTML = `<div class="bd">${body}</div><div class="ft">
       <button class="btn" id="bopen">Open ${esc(dstTitle)}</button><span style="flex:1"></span>
@@ -998,6 +1050,7 @@ async function runBackup(src, dst, chunk, jobId, opts = {}) {
       try { const r = await api("/api/rerun", { id: job.id }); m.close(); runBackup(src, dst, chunk, r.id, opts).then(settle); }
       catch (e) { toast(e.message, true); }
     });
+    if (agent && ok) m.el.dataset.agentDone = "1";   // the assistant may close its own successful dialog
     toast(ok ? `Copied and checked ${files.toLocaleString()} file${files === 1 ? "" : "s"}${byteChecked ? " byte-for-byte" : ""} → ${dstTitle}` : j.state === "cancelled" ? "Copy stopped" : "Some files didn't copy", !ok);
     if (opts.chain && ok) { m.close(); settle(j); } else if (!opts.chain) settle(j);   // chained + failed: settle when the dialog is dismissed
     void cancelled; void hidden;
@@ -1285,6 +1338,247 @@ addEventListener("keydown", e => {
   }
 });
 
+// ------------------------------------------------------------------ agent mode
+// agent_cli.py queues what it wants; the window acts it out with a visible cursor, through the same
+// handlers a real click uses. Real input from the user always wins.
+const AG = { after: 0, acting: false, paused: false, stop: "", userAt: 0, agentView: "", chain: Promise.resolve(), x: innerWidth / 2, y: innerHeight / 2 };
+const calm = matchMedia("(prefers-reduced-motion: reduce)");
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const pace = ms => document.hidden ? Promise.resolve() : sleep(ms);   // a minimised window never waits for animation
+const sepOf = loc => isPC(loc) ? "\\" : "/";
+const norm = (loc, p) => isPC(loc) ? p.toLowerCase().replace(/\\$/, "") : p.replace(/\/$/, "");
+const samePlace = (a, loc, path) => a.loc === loc && (loc === "home" || norm(loc, a.path) === norm(loc, path));
+const under = (loc, anc, p) => norm(loc, p) === norm(loc, anc) || norm(loc, p).startsWith(norm(loc, anc) + sepOf(loc));
+const nextSeg = (loc, anc, p) => p.slice(norm(loc, anc).length + 1).split(sepOf(loc))[0];
+const sameName = (loc, a, b) => isPC(loc) ? a.toLowerCase() === b.toLowerCase() : a === b;
+
+for (const ev of ["mousedown", "keydown", "wheel"]) addEventListener(ev, e => {
+  if (!e.isTrusted || e.target.closest?.("#agentpane, #agbar, #agbtn")) return;
+  AG.userAt = Date.now(); if (AG.acting) AG.stop = "the user took over";
+}, { capture: true, passive: true });
+
+async function hold() {
+  while (AG.paused && !AG.stop) await sleep(200);
+  if (AG.stop) throw new Error(AG.stop);
+}
+async function point(el, text) {
+  await hold();
+  if (!el) throw new Error("couldn't find the control for: " + text);
+  el.scrollIntoView({ block: "nearest", inline: "nearest" });
+  const r = el.getBoundingClientRect(), cur = $("#agcur"), box = $("#agbox");
+  AG.x = r.left + Math.min(r.width / 2, 60); AG.y = r.top + r.height / 2;
+  cur.style.display = box.style.display = "block";
+  cur.classList.toggle("flip", AG.x > innerWidth - 340);
+  $("span", cur).textContent = text;
+  cur.style.transform = `translate(${AG.x}px, ${AG.y}px)`;
+  Object.assign(box.style, { left: r.left - 3 + "px", top: r.top - 3 + "px", width: r.width + 6 + "px", height: r.height + 6 + "px" });
+  await pace(calm.matches ? 400 : 700);
+  await hold();
+}
+async function press(el, text, act = () => el.click()) {
+  await point(el, text);
+  if (el.disabled) throw new Error(el.textContent.trim() + " is greyed out");
+  const rip = $("#agrip"); rip.classList.remove("go"); void rip.offsetWidth;
+  rip.style.left = AG.x + "px"; rip.style.top = AG.y + "px"; if (!calm.matches) rip.classList.add("go");
+  await pace(200); await hold();
+  act();
+}
+const dblclick = el => () => el.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+
+// get to a folder the way a person would: open rows going down, breadcrumbs going up
+async function walkTo(loc, path) {
+  if (loc === "phone" && !phoneOK()) throw new Error("the phone isn't connected");
+  for (let step = 0; step < 40 && !samePlace(S, loc, path); step++) {
+    if (S.loc === loc && loc !== "home" && under(loc, S.path, path)) {
+      const next = nextSeg(loc, S.path, path), i = (S.visible || []).findIndex(r => r.dir && sameName(loc, r.name, next));
+      if (i < 0) break;
+      await press(itemEl(i), `Opening ${S.visible[i].name}`, dblclick(itemEl(i)));
+    } else if (S.loc === "home") {
+      const card = [...listEl.querySelectorAll(".card")].filter(c => c.dataset.loc === loc && under(loc, c.dataset.path, path))
+        .sort((a, b) => b.dataset.path.length - a.dataset.path.length)[0];
+      if (!card) break;
+      await press(card, `Opening ${$(".t", card).textContent}`, dblclick(card));
+    } else {
+      const parts = crumbParts(S.loc, S.path);
+      let j = parts.length - 1; while (j > 0 && !(parts[j].loc === loc && under(loc, parts[j].path, path))) j--;
+      await press($("#crumbs").querySelectorAll(".seg")[j], `Going to ${parts[j].label}`);
+    }
+    await S.nav;
+  }
+  if (!samePlace(S, loc, path)) { await hold(); await navigate(loc, path); }   // not reachable by clicking (hidden folder)
+  await S.nav;
+  if (S.error && loc !== "home") throw new Error(S.error);
+}
+async function selectNames(names) {
+  const found = names.map(n => (S.visible || []).find(r => sameName(S.loc, r.name, n))?.name);
+  const missing = names.filter((n, i) => !found[i]);
+  if (missing.length) throw new Error("not in this folder: " + missing.join(", "));
+  for (const [k, name] of found.slice(0, 8).entries()) {
+    const el = itemEl(S.visible.findIndex(r => r.name === name));
+    await press(el, `Ticking ${name}`, () => {
+      el.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0, ctrlKey: k > 0 }));
+      el.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+    });
+  }
+  setSel(found, found[0]);
+}
+async function pickDest(dlg, loc, path, existing) {   // click through the Copy to… picker
+  const made = new Set();
+  for (let step = 0; step < 40; step++) {
+    await S.drawing;
+    const p = S.pick();
+    if (samePlace(p, loc, path)) return;
+    if (p.loc === loc && under(loc, p.path, path)) {
+      const next = nextSeg(loc, p.path, path), row = [...dlg.querySelectorAll("#plist [data-name]")].find(e => sameName(loc, e.dataset.name, next));
+      if (row) { await press(row, `Opening ${next}`); continue; }
+      if (under(loc, join(loc, p.path, next), existing)) { await hold(); S.setPick({ loc, path }); continue; }   // there, but hidden from the list
+      if (made.has(next)) break;
+      made.add(next);
+      await press($("#pnew", dlg), "New folder");
+      const inp = $("#askv"), ask = inp.closest(".dlg");
+      await point(inp, `Naming it ${next}`); inp.value = next;
+      await press($("[data-y]", ask), "Creating it");
+      for (let k = 0; k < 100 && S.pick() === p; k++) await sleep(100);
+    } else if (p.loc === "home") {
+      const row = [...dlg.querySelectorAll("#plist [data-loc]")].filter(e => e.dataset.loc === loc && under(loc, e.dataset.path, path))
+        .sort((a, b) => b.dataset.path.length - a.dataset.path.length)[0];
+      if (!row) break;
+      await press(row, `Opening ${row.textContent.trim()}`);
+    } else {
+      const parts = crumbParts(p.loc, p.path);
+      let j = parts.length - 1; while (j > 0 && !(parts[j].loc === loc && under(loc, parts[j].path, path))) j--;
+      await press($("#pcrumbs", dlg).querySelectorAll(".seg")[j], `Going to ${parts[j].label}`);
+    }
+  }
+  throw new Error("couldn't reach the destination folder in the picker");
+}
+async function agentCopy(c) {
+  await walkTo(c.loc, c.path);
+  await selectNames(c.names);
+  await press($("#copyto"), "Pressing Copy to…");
+  const dlg = [...document.querySelectorAll(".dlg.copy")].pop();
+  let id;
+  try {
+    await pickDest(dlg, c.dst_loc, c.dst, c.dst_exists);
+    const box = $("#pchunk", dlg);
+    if (!!c.chunk_gb !== box.checked) await press(box, c.chunk_gb ? "Copying in chunks" : "Turning chunks off");
+    if (c.chunk_gb) { const sel = $("#pchunksize", dlg); await press(sel, `${c.chunk_gb} GB chunks`, () => { sel.value = String(c.chunk_gb); }); }
+    const go = $("#pgo", dlg);
+    let started; const job = new Promise(r => started = r);
+    await press(go, "Starting the copy", () => { S.agentCopy = { check: c.check, started }; go.click(); });
+    id = await job;
+  } catch (e) {
+    if (AG.stop !== "the user took over" && dlg.isConnected) $("#pcancel", dlg).click();   // their dialog now, if they took over
+    throw e;
+  }
+  if (!id) throw new Error("the app couldn't start the copy");
+  try {   // the copy is running now, so whatever happens next it counts as done
+    await pace(900);
+    await press($(`.dlg[data-job="${id}"] #bhide`), "Hiding this; progress stays in the panel");
+  } catch {}
+  return { job: id };
+}
+const ACTS = {
+  open: c => walkTo(c.loc, c.path),
+  select: async c => { await walkTo(c.loc, c.path); await selectNames(c.names); },
+  copy: agentCopy,
+  cancel: async c => {
+    showAgent(true);
+    const btn = $(`#agjobs [data-job="${c.id}"] .btn`);
+    if (!btn || btn.hidden) throw new Error("that copy has already finished");
+    await press(btn, "Cancelling the copy");
+  },
+};
+function agentBar() {
+  $("#agbar").style.display = AG.acting || AG.paused ? "flex" : "none";
+  $("#agglow").style.display = AG.acting && !AG.paused ? "block" : "none";
+  $("#agbar b").textContent = AG.paused ? "Assistant paused" : "Assistant is working";
+  $("#agpause").textContent = AG.paused ? "Resume" : "Pause";
+  $("#agstop").hidden = !AG.acting;
+  if (!AG.acting) $("#agcur").style.display = $("#agbox").style.display = "none";
+}
+async function performing(fn) {
+  AG.acting = true; AG.stop = "";
+  const cur = $("#agcur"); cur.style.transform = `translate(${AG.x}px, ${AG.y}px)`; agentBar();
+  try { return await fn(); }
+  finally { await pace(500); AG.acting = false; AG.agentView = JSON.stringify(viewNow()); agentBar(); }
+}
+async function agentDo(c) {
+  let result;
+  try {
+    if (AG.paused) throw new Error("the user paused the assistant");
+    if (Date.now() - AG.userAt < 4000) throw new Error("the user is using the window right now; try again shortly");
+    result = await performing(async () => {
+      for (const d of document.querySelectorAll(".dlg.prog[data-agent-done]")) await press($("#bnext", d), "Closing the finished copy");
+      if (c.action !== "cancel" && document.querySelector('.scrim:not([style*="none"]), .menu, input.rn'))
+        throw new Error("a dialog or menu is open in the window");
+      return { ok: true, ...(await ACTS[c.action](c)) };
+    });
+  } catch (e) { result = { ok: false, why: e.message }; }
+  await api("/api/agent/ack", { cid: c.cid, result }).catch(() => {});
+}
+$("#agpause").onclick = () => { AG.paused = !AG.paused; agentBar(); };
+$("#agstop").onclick = () => { AG.stop = "the user pressed Stop"; AG.paused = true; agentBar(); };
+
+function showAgent(on) {
+  $("#main").classList.toggle("agent", on); localSet("agent", on ? "1" : "0");
+  if (on) { $("#agbtn").classList.remove("unread"); $("#agfeed").scrollTop = 1e9; }
+}
+$("#agbtn").onclick = () => showAgent(!$("#main").classList.contains("agent"));
+$("#agform").onsubmit = async e => {
+  e.preventDefault();
+  const text = $("#agnote").value.trim(); if (!text) return;
+  try { await api("/api/agent/note", { text }); $("#agnote").value = ""; } catch (x) { toast(x.message, true); }
+};
+const WHO = { assistant: "Assistant", you: "You", app: "Phone Transfer" };
+function agentFeed(events) {
+  for (const e of events) {
+    AG.after = e.seq;
+    if (e.kind === "view") continue;
+    const d = document.createElement("div"); d.className = "agmsg " + e.kind;
+    d.innerHTML = `<b>${WHO[e.who]} · ${new Date(e.t * 1000).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })}</b>${esc(e.text)}`;
+    $("#agfeed").appendChild(d); $("#agfeed").scrollTop = 1e9;
+    const open = $("#main").classList.contains("agent");
+    if (e.who !== "assistant" || open) { if (e.kind !== "say" || !open) continue; }
+    else if (e.kind === "say" || localGet("agent", null) === null) showAgent(true);
+    else $("#agbtn").classList.add("unread");
+    if (e.kind === "say" && Date.now() / 1000 - e.t < 10)
+      AG.chain = AG.chain.then(() => AG.paused ? null : performing(() => point(d, "Saying this")).catch(() => {}));
+  }
+}
+function agentJobs(jobs) {
+  const box = $("#agjobs"), ids = new Set(jobs.map(j => j.id));
+  box.querySelectorAll(".agjob").forEach(el => ids.has(el.dataset.job) || el.remove());
+  $("#agnone").hidden = !!jobs.length;
+  for (const j of jobs) {
+    let el = box.querySelector(`[data-job="${j.id}"]`);
+    if (!el) {   // updated in place afterwards, so Cancel never moves under the pointer
+      el = document.createElement("div"); el.className = "agjob"; el.dataset.job = j.id;
+      el.innerHTML = `<div class="t"></div><div class="bar"><i></i></div><div class="s"></div><button class="btn">Cancel</button>`;
+      $(".btn", el).onclick = e => api("/api/cancel", { id: j.id, by: e.isTrusted ? "you" : "assistant" }).catch(x => toast(x.message, true));
+      box.appendChild(el);
+    }
+    const pct = j.total ? Math.min(100, j.done / j.total * 100) : j.state === "done" ? 100 : 0;
+    $(".t", el).textContent = `${j.name || "Copy"} → ${j.dst}${j.by === "assistant" ? "  (assistant)" : ""}`;
+    $(".bar i", el).style.width = pct.toFixed(1) + "%";
+    $(".s", el).textContent = [j.state, `${Math.floor(pct)}%`, j.total ? `${human(j.done)} of ${human(j.total)}` : "",
+      j.speed ? human(j.speed) + "/s" : "", j.kept ? `${j.kept} existing left alone` : "", j.bad ? `${j.bad} not right` : "", ...j.errors].filter(Boolean).join(" · ");
+    $(".btn", el).hidden = j.finished;
+  }
+}
+const viewNow = () => ({ loc: S.loc, path: S.path, sel: [...S.sel], title: titleOf(S.loc, S.path) });
+async function agentSync() {   // a long poll, not a timer: Edge slows timers in minimised windows, not requests
+  for (;;) {
+    try {
+      const view = viewNow(), by_agent = AG.acting || JSON.stringify(view) === AG.agentView;
+      const j = await api("/api/agent/sync", { after: AG.after, view, by_agent, paused: AG.paused });
+      agentFeed(j.events); agentJobs(j.jobs);
+      for (const c of j.cmds) AG.chain = AG.chain.then(() => agentDo(c));
+    } catch { await sleep(2000); }
+  }
+}
+if (localGet("agent", null) === "1") showAgent(true);
+
 // ------------------------------------------------------------------ wiring
 $("#back").onclick = goBack; $("#fwd").onclick = goFwd; $("#up").onclick = goUp; $("#refresh").onclick = () => { refreshStatus(); load(); };
 $("#copyto").onclick = copyTo; $("#newfolder").onclick = newFolder; $("#delete").onclick = del; $("#props").onclick = properties;
@@ -1320,7 +1614,7 @@ async function refreshStatus() {
 }
 setInterval(() => api("/api/ping").catch(() => {}), 3000); api("/api/ping");   // refreshStatus reports the outage
 setInterval(refreshStatus, 3000);
-refreshStatus().then(() => navigate("home", "", { record: false }));
+refreshStatus().then(() => navigate("home", "", { record: false })).then(agentSync);
 </script>
 </body>
 </html>

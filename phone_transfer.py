@@ -26,6 +26,10 @@ PHONE_ROOT = "/sdcard"
 HOME = os.path.expanduser("~")
 CACHE = os.path.join(tempfile.gettempdir(), "phone_transfer_cache")
 TOKEN = secrets.token_urlsafe(16)
+AGENT_TOKEN = secrets.token_urlsafe(16)   # what agent_cli.py gets: only the endpoints in AGENT_GET / AGENT_POST
+# where agent_cli.py finds the running app (the env var keeps tests away from the real one)
+STATE_FILE = os.environ.get("PHONE_TRANSFER_STATE") or os.path.join(
+    os.environ.get("LOCALAPPDATA") or tempfile.gettempdir(), "PhoneTransfer", "agent.json")
 IMAGE_EXT = {"jpg", "jpeg", "png", "gif", "webp", "bmp", "tif", "tiff", "ico"}
 os.makedirs(CACHE, exist_ok=True)
 
@@ -343,6 +347,160 @@ def public_job(j):
             if k not in ("proc", "procs", "items", "uploads", "paths", "only")}
 
 
+def job_summary(j):
+    """One line of progress for the agent panel and agent_cli.py, whoever started the job."""
+    hashing = j["state"] == "checking contents"
+    done = j.get("hashed", 0) if hashing else j["done"] + j["cur"]
+    total = j.get("hash_total", 0) if hashing else j["total"]
+    since = j.get("t_hash") if hashing else j["t0"]
+    moving = j["state"] in ("copying", "verifying chunk", "checking contents")
+    res = j.get("results", [])
+    return dict(id=j["id"], by=j.get("by", "you"), state=j["state"], name=j["name"], dst=j.get("dst", ""),
+                done=done, total=total, speed=done / max(0.5, time.time() - since) if moving and since else 0,
+                files_done=j.get("files_done", 0), files_total=j.get("files_total", 0),
+                errors=(j["errors"] + j.get("log", []))[-3:], kept=j.get("kept", 0),
+                bad=sum(r["missing_n"] + r["wrong_n"] + r["corrupt_n"] for r in res),
+                finished=bool(j["finished_at"]))
+
+
+# ------------------------------------------------------------ agent mode (agent_cli.py drives the window)
+AGENT_GET = {"/api/status", "/api/list", "/api/breakdown", "/api/agent/state", "/api/agent/inbox", "/api/agent/du"}
+AGENT_POST = {"/api/agent/do", "/api/breakdown", "/api/breakdown_stop"}   # nothing that deletes, moves, renames or opens
+AG = threading.Condition()
+LOG = []   # activity feed: {seq, t, who: assistant|you|app, kind, text}
+AGENT = dict(seq=0, read=0, view=None, window_t=0.0, paused=False, cmds={})
+
+
+def note(who, kind, text):
+    with AG:
+        AGENT["seq"] += 1
+        LOG.append(dict(seq=AGENT["seq"], t=time.time(), who=who, kind=kind, text=text))
+        del LOG[:-500]
+        AG.notify_all()
+
+
+def window_open():
+    return time.time() - AGENT["window_t"] < 3
+
+
+def agent_sync(b):
+    """The window's long poll: it reports what it shows, and gets new activity, jobs and things to act out."""
+    view, after = b.get("view"), b.get("after", 0)
+    pending = lambda: [c for c in AGENT["cmds"].values() if not c["taken"]]
+    with AG:
+        AGENT["window_t"] = time.time()
+        AGENT["paused"] = bool(b.get("paused"))
+        changed = view and AGENT["view"] is not None and view != AGENT["view"] and not b.get("by_agent")
+        AGENT["view"] = view or AGENT["view"]
+        if changed:   # only the latest unread view matters, so replace rather than pile up
+            LOG[:] = [e for e in LOG if not (e["kind"] == "view" and e["seq"] > AGENT["read"])]
+            sel = view.get("sel") or []
+            note("you", "view", f"Looking at {view.get('title')}" + (f", selected: {', '.join(sel[:20])}" + (" …" if len(sel) > 20 else "") if sel else ""))
+        AG.wait_for(lambda: pending() or (LOG and LOG[-1]["seq"] > after), timeout=1)
+        AGENT["window_t"] = time.time()
+        cmds = pending()
+        for c in cmds: c["taken"] = True
+        events = [e for e in LOG if e["seq"] > after]
+    return {"events": events, "cmds": [c["cmd"] for c in cmds], "jobs": [job_summary(j) for j in list(JOBS.values())]}
+
+
+def describe(a):
+    where = lambda loc, path: "This PC" if loc == "home" else ("phone:" + path if loc == "phone" else path)
+    names = lambda: ", ".join(a["names"][:5]) + (" …" if len(a["names"]) > 5 else "")
+    if a["action"] == "open": return f"Open {where(a['loc'], a['path'])}"
+    if a["action"] == "select": return f"Select {names()} in {where(a['loc'], a['path'])}"
+    if a["action"] == "copy": return f"Copy {names()} from {where(a['loc'], a['path'])} to {where(a['dst_loc'], a['dst'])}"
+    return f"Cancel copy to {JOBS[a['id']].get('dst', '')}"
+
+
+def agent_do(a):
+    """Act out a command in the window; with no window, do it here. Never runs the same command twice."""
+    if a["action"] == "say":
+        note("assistant", "say", str(a["text"])[:2000])
+        return {"ok": True, "shown": window_open()}
+    if a["action"] not in ("open", "select", "copy", "cancel"):
+        return {"ok": False, "why": "unknown action"}
+    if AGENT["paused"] and window_open():
+        return {"ok": False, "why": "the user paused or stopped the assistant in the window"}
+    if a["action"] == "copy":
+        if ctypes.windll.shell32.IsUserAnAdmin():
+            return {"ok": False, "why": "the app is running as administrator; copy from the window instead"}
+        missing = [n for n in a["names"] if not exists(a["loc"], pjoin(a["loc"], a["path"], n))]
+        if missing or not a["names"]:
+            return {"ok": False, "why": "not found: " + ", ".join(missing)}
+        if exists(a["dst_loc"], a["dst"]) and not is_dir(a["dst_loc"], a["dst"]):
+            return {"ok": False, "why": "the destination is a file, not a folder"}
+    if a["action"] == "cancel" and a["id"] not in JOBS:
+        return {"ok": False, "why": "no such job"}
+    if a["action"] == "copy":
+        a["dst_exists"] = existing_part(a["dst_loc"], a["dst"])   # so the window never "creates" a hidden folder
+    what = describe(a)
+    note("assistant", "do", what)
+    result = None
+    if window_open():
+        cid = secrets.token_hex(6)
+        c = {"cmd": dict(a, cid=cid), "taken": False, "result": None}
+        with AG:
+            AGENT["cmds"][cid] = c; AG.notify_all()
+            AG.wait_for(lambda: c["taken"], timeout=5)
+            if c["taken"]:
+                AG.wait_for(lambda: c["result"], timeout=120)
+                result = c["result"] or {"ok": False, "why": "the window hasn't finished it yet (paused?); check status before retrying"}
+            del AGENT["cmds"][cid]   # not taken: withdrawn, so it's safe to do it here
+    if result is None:
+        result = do_direct(a)
+    if not result["ok"]:
+        note("app", "fail", f"{what}: not done, {result.get('why')}")
+    return result
+
+
+def existing_part(loc, path):
+    """The deepest folder of path that is already there."""
+    while not exists(loc, path):
+        up = os.path.dirname(path) if loc == "pc" else path.rpartition("/")[0]
+        if not up or up == path: break
+        path = up
+    return path
+
+
+def do_direct(a):
+    if a["action"] == "cancel":
+        cancel_job(a["id"]); return {"ok": True, "shown": False}
+    if a["action"] == "copy":
+        if a["dst_loc"] == "pc": os.makedirs(a["dst"], exist_ok=True)
+        job = new_job(kind="backup", src_loc=a["loc"], paths=[pjoin(a["loc"], a["path"], n) for n in a["names"]],
+                      dst_loc=a["dst_loc"], dst=a["dst"], chunk_gb=a.get("chunk_gb", 0), dst_title=a["dst"],
+                      check=a.get("check", True), by="assistant", keep=True)
+        threading.Thread(target=run_backup, args=(job,), daemon=True).start()
+        return {"ok": True, "shown": False, "job": job["id"]}
+    return {"ok": False, "why": "no window is open, so there is nothing to show it in"}
+
+
+def cancel_job(jid):
+    job = JOBS.get(jid)
+    if job:
+        job["cancel"] = True
+        for p in list(job.get("procs") or ()):
+            try: p.kill()
+            except OSError: pass
+
+
+def write_state(port):
+    os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
+    with open(STATE_FILE + ".tmp", "w", encoding="utf-8") as f:
+        json.dump({"port": port, "token": AGENT_TOKEN, "pid": os.getpid()}, f)
+    os.replace(STATE_FILE + ".tmp", STATE_FILE)
+
+
+def clear_state():
+    try:
+        with open(STATE_FILE, encoding="utf-8") as f:
+            if json.load(f)["token"] != AGENT_TOKEN: return   # a newer instance owns it
+        os.remove(STATE_FILE)
+    except (OSError, ValueError, KeyError):
+        pass
+
+
 # ------------------------------------------------------------ "Copy to..." with verify + chunks
 def file_map(loc, root):
     """{relative/path: size} for every file under root (or {name: size} if root is a file)."""
@@ -500,7 +658,7 @@ def run_backup(job):
     chunk = int(float(job.get("chunk_gb") or 0) * 1024 ** 3)
     check = job.get("check", True)
     job.update(procs=set(), log=[], files_done=0, results=[], chunk_i=0, chunk_n=0, files_total=0,
-               hashed=0, hash_total=0, hash_algo="", note="", t_hash=0)
+               hashed=0, hash_total=0, hash_algo="", note="", t_hash=0, kept=0)
     try:
         algo = "sha256"
         if check and "phone" in (src_loc, dst_loc):
@@ -520,9 +678,18 @@ def run_backup(job):
             if job.get("only") is not None:   # one half of a folder split across two drives
                 src_map = {r: sz for r, sz in src_map.items() if r in job["only"]}
             single = len(src_map) == 1 and not is_dir(src_loc, p)
+            if job.get("keep") and single and is_dir(dst_loc, pjoin(dst_loc, dst, name)):
+                raise ValueError(f"There's already a folder called “{name}” at the destination.")
             dst_root = dst if single else pjoin(dst_loc, dst, name)
             have = file_map(dst_loc, pjoin(dst_loc, dst, name))   # exact sizes, for files and folders
             todo = [r for r, sz in src_map.items() if have.get(r) != sz]     # same size already there = done (resume)
+            if job.get("keep"):   # started by the assistant: never write over a file that is already there
+                fold = str.casefold if dst_loc == "pc" else str
+                there = {fold(r) for r in have}
+                job["kept"] += sum(fold(r) in there for r in todo)
+                todo = [r for r in todo if fold(r) not in there]
+                if any(x["name"].casefold() == name.casefold() for x in plan):
+                    raise ValueError(f"Two selected items are both called “{name}”; copy them one at a time.")
             plan.append(dict(path=p, name=name, single=single, dst_root=dst_root, src_map=src_map, todo=todo,
                              skipped=len(src_map) - len(todo)))
             job["total"] += sum(src_map[r] for r in todo); job["files_total"] += len(todo)
@@ -609,16 +776,18 @@ def run_backup(job):
             for it, res, rels in checks:
                 bad = content_mismatches(job, it, rels, algo)
                 fixed = 0
-                if bad:   # changed in transit (or an old same-size file that differs): copy again once, then re-check
-                    job["note"] = f"Copying {len(bad):,} changed file{'s' if len(bad) != 1 else ''} again…"
+                redo = [r for r in bad if not job.get("keep") or r in it["todo"]]
+                job["kept"] += len(bad) - len(redo)
+                if redo:   # changed in transit (or an old same-size file that differs): copy again once, then re-check
+                    job["note"] = f"Copying {len(redo):,} changed file{'s' if len(redo) != 1 else ''} again…"
                     files_done = job["files_done"]
-                    copy_files(job, src_loc, it["path"], dst_loc, it["dst_root"], bad, it["single"])
+                    copy_files(job, src_loc, it["path"], dst_loc, it["dst_root"], redo, it["single"])
                     job["files_done"] = files_done
                     job["note"] = ""
-                    job["hash_total"] += sum(2 * it["src_map"][r] for r in bad)
-                    still = content_mismatches(job, it, bad, algo)
-                    fixed = len(bad) - len(still)
-                    bad = still
+                    job["hash_total"] += sum(2 * it["src_map"][r] for r in redo)
+                    still = content_mismatches(job, it, redo, algo)
+                    fixed = len(redo) - len(still)
+                    bad = [r for r in bad if r not in redo] + still
                 res.update(checked=True, corrupt=bad[:50], corrupt_n=len(bad), fixed_n=fixed,
                            ok=res["ok"] and not bad)
         job["state"] = "done"
@@ -630,6 +799,9 @@ def run_backup(job):
     except Exception as e:
         job["errors"].append(str(e)); job["state"] = "failed"
     job["finished_at"] = time.time()
+    ok = job["state"] == "done" and all(r["ok"] for r in job["results"])
+    note("app", "job", f"Copy to {dst}: " + ("copied and checked" if ok else "finished with problems" if job["state"] == "done" else job["state"])
+         + (f"; {job['kept']} different file(s) already there were left alone" if job["kept"] else ""))
     if job["state"] != "done":   # don't leave adb running after a cancel or failure
         for p in list(job["procs"]):
             try: p.kill()
@@ -700,20 +872,37 @@ class Handler(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length") or 0)
         return json.loads(self.rfile.read(n) or b"{}")
 
-    def authed(self, qs):
-        return self.headers.get("X-Token") == TOKEN or qs.get("t", [""])[0] == TOKEN
+    def authed(self, qs, path):
+        sent = self.headers.get("X-Token") or qs.get("t", [""])[0]
+        return sent == TOKEN or (sent == AGENT_TOKEN and path in (AGENT_GET if self.command == "GET" else AGENT_POST))
 
     def do_GET(self):
         u = urlparse(self.path); qs = parse_qs(u.query); g = lambda k, d="": qs.get(k, [d])[0]
-        if u.path == "/":
+        if u.path == "/" and g("t") == TOKEN:   # the page carries the window's token, so it needs it too
             with open(os.path.join(HERE, "ui.html"), "rb") as f:
                 return self.send(200, f.read().replace(b"__TOKEN__", TOKEN.encode()), "text/html; charset=utf-8")
         if u.path == "/icon.png":   # the window's taskbar icon; no token needed, it's a public image
             with open(os.path.join(HERE, "icon.png"), "rb") as f:
                 return self.send(200, f.read(), "image/png")
-        if not self.authed(qs):
+        if not self.authed(qs, u.path):
             return self.js({"error": "forbidden"}, 403)
         try:
+            if u.path == "/api/agent/state":
+                return self.js({"view": AGENT["view"] if window_open() else None, "window": window_open(), "paused": AGENT["paused"],
+                                "jobs": [job_summary(j) for j in list(JOBS.values())],
+                                "unread": sum(e["who"] == "you" and e["seq"] > AGENT["read"] for e in list(LOG))})
+            if u.path == "/api/agent/inbox":
+                with AG:
+                    after = 0 if g("all") else AGENT["read"]
+                    out = [e for e in LOG if e["seq"] > after and (g("all") or e["who"] == "you")]
+                    AGENT["read"] = AGENT["seq"]
+                return self.js({"messages": out})
+            if u.path == "/api/agent/du":   # size of everything directly inside a phone folder, one adb call
+                _, out = sh(f"du -s -k {q(dslash(g('path')))}* 2>/dev/null")
+                rows = [{"name": pbase("phone", p), "bytes": int(k) * 1024}
+                        for k, _, p in (l.partition("\t") for l in out.splitlines()) if k.isdigit() and p]
+                note("assistant", "look", f"Measured phone:{g('path')}")
+                return self.js({"rows": sorted(rows, key=lambda r: -r["bytes"])})
             if u.path == "/api/ping":
                 LAST_PING.update(t=time.time(), seen=True); return self.js({"ok": True})
             if u.path == "/api/status":
@@ -723,6 +912,8 @@ class Handler(BaseHTTPRequestHandler):
                 loc, path = g("loc"), g("path")
                 if loc == "phone" and phone_status()["state"] != "ok":
                     return self.js({"error": "phone", "message": "Your phone isn't connected."}, 409)
+                if self.headers.get("X-Token") == AGENT_TOKEN:
+                    note("assistant", "look", f"Looked in {'phone:' if loc == 'phone' else ''}{path}")
                 return self.js({"rows": list_dir(loc, path)})
             if u.path == "/api/job":
                 j = JOBS.get(g("id"))
@@ -760,21 +951,36 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         u = urlparse(self.path); qs = parse_qs(u.query)
-        if not self.authed(qs):
+        if not self.authed(qs, u.path):
             return self.js({"error": "forbidden"}, 403)
         try:
             b = self.body()
+            if u.path == "/api/agent/sync":
+                return self.js(agent_sync(b))
+            if u.path == "/api/agent/do":
+                return self.js(agent_do(b))
+            if u.path == "/api/agent/ack":
+                with AG:
+                    c = AGENT["cmds"].get(b.get("cid"))
+                    if c: c["result"] = dict(b["result"], shown=True); AG.notify_all()
+                return self.js({"ok": True})
+            if u.path == "/api/agent/note":
+                note("you", "note", str(b["text"])[:2000]); return self.js({"ok": True})
             if u.path == "/api/backup":
                 job = new_job(kind="backup", src_loc=b["src_loc"], paths=b["paths"], dst_loc=b["dst_loc"],
                               dst=b["dst"], chunk_gb=b.get("chunk_gb", 0), dst_title=b.get("dst_title", ""),
                               check=b.get("check", True))
+                if b.get("agent"):   # the window pressing "Copy here" for the assistant
+                    job.update(by="assistant", keep=True, check=b["agent"].get("check", True))
+                else:
+                    note("you", "do", f"Started a copy to {b['dst']}")
                 threading.Thread(target=run_backup, args=(job,), daemon=True).start()
                 return self.js({"id": job["id"]})
             if u.path == "/api/rerun":   # "Copy missing files" for a split half: same files, same drive
                 old = JOBS.get(b["id"])
                 if not old:
                     return self.js({"error": "gone", "message": "That copy is too old to repeat. Start it again from Breakdown storage."}, 410)
-                job = new_job(**{k: old[k] for k in ("kind", "src_loc", "paths", "dst_loc", "dst", "chunk_gb", "dst_title", "only", "check")})
+                job = new_job(**{k: old.get(k) for k in ("kind", "src_loc", "paths", "dst_loc", "dst", "chunk_gb", "dst_title", "only", "check")})
                 threading.Thread(target=run_backup, args=(job,), daemon=True).start()
                 return self.js({"id": job["id"]})
             if u.path == "/api/split_backup":
@@ -810,18 +1016,15 @@ class Handler(BaseHTTPRequestHandler):
                 if r <= 32:
                     return self.js({"error": "elevate", "message": f"Phone Transfer wasn't restarted (Windows said no, or it failed; code {r})."}, 500)
                 # the elevated copy is starting with its own window; step aside once this reply is out
-                threading.Timer(1.5, lambda: os._exit(0)).start()
+                threading.Timer(1.5, lambda: (clear_state(), os._exit(0))).start()
                 return self.js({"ok": True})
             if u.path == "/api/breakdown_stop":
                 if b.get("id") in BREAKDOWNS: BREAKDOWNS.pop(b["id"])["stop"] = True
                 return self.js({"ok": True})
             if u.path == "/api/cancel":
-                job = JOBS.get(b["id"])
-                if job:
-                    job["cancel"] = True
-                    for p in list(job.get("procs") or ()):
-                        try: p.kill()
-                        except OSError: pass
+                if b["id"] in JOBS and b.get("by") != "assistant":
+                    note("you", "do", f"Cancelled a copy to {JOBS[b['id']].get('dst', '')}")
+                cancel_job(b["id"])
                 return self.js({"ok": True})
             if u.path == "/api/mkdir":
                 loc, path, name = b["loc"], b["path"], b.get("name") or "New folder"
@@ -907,7 +1110,8 @@ def main():
     s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     server.daemon_threads = True
-    url = f"http://127.0.0.1:{port}/"
+    url = f"http://127.0.0.1:{port}/?t={TOKEN}"
+    write_state(port)
     edge = find_edge()
     if "--no-window" not in sys.argv:
         if edge:
@@ -923,11 +1127,14 @@ def main():
                 busy = any(not j["finished_at"] for j in list(JOBS.values()))
                 # Edge slows timers in minimized windows to about once a minute, so allow a long gap
                 if LAST_PING["seen"] and not busy and time.time() - LAST_PING["t"] > 150:
-                    os._exit(0)
+                    clear_state(); os._exit(0)
         threading.Thread(target=watchdog, daemon=True).start()
     if sys.stdout:   # None under pythonw (Start Menu / hub launch): printing there would crash
-        print(f"Phone Transfer running at {url}?t={TOKEN}" if "--no-window" in sys.argv else f"Phone Transfer running on port {port}", flush=True)
-    server.serve_forever()
+        print(f"Phone Transfer running at {url}" if "--no-window" in sys.argv else f"Phone Transfer running on port {port}", flush=True)
+    try:
+        server.serve_forever()
+    finally:
+        clear_state()
 
 
 if __name__ == "__main__":
