@@ -5,7 +5,8 @@
   python agent_cli.py breakdown "D:\\Photos"
   python agent_cli.py open phone:DCIM/Camera
   python agent_cli.py select phone:DCIM Camera Screenshots
-  python agent_cli.py copy phone:DCIM/Camera "E:\\Phone Backup" --chunk-gb 10 --wait
+  python agent_cli.py copy phone:DCIM/Camera "E:\\Phone Backup" --chunk-gb 10 --wait   (or --chunks 3)
+  python agent_cli.py job JOB              (chunks, check progress, flagged and renamed files)
   python agent_cli.py watch [JOB]          (alias: wait)
   python agent_cli.py cancel JOB
   python agent_cli.py say "Camera is copied"
@@ -105,6 +106,10 @@ def job_line(j):
     s += f"  {j['name']} -> {j['dst']}  (by {j['by']})"
     if j["kept"]: s += f"  [{j['kept']} existing files left alone]"
     if j["bad"]: s += f"  [{j['bad']} files not right]"
+    if j.get("renamed"): s += f"  [{j['renamed']} renamed for Windows]"   # .get: an app started before an update
+    if j.get("chunks"): s += "  chunks: " + ", ".join(map(human, j["chunks"]))
+    for who, x in zip(("source", "copy"), j.get("sides") or []):
+        s += f"  | {who} read {human(x['done'])} of {human(x['total'])} at {human(x['speed'])}/s"
     if j["errors"]: s += "  errors: " + " | ".join(j["errors"])
     return s
 
@@ -138,6 +143,22 @@ def run(a):
                 "view: " + (f"{v['loc']} {v['path']}  selected: {', '.join(v['sel']) or 'nothing'}" if v else "-"),
                 f"unread from user: {s['unread']}"] + ([job_line(j) for j in s["jobs"]] or ["no jobs"])
         return s, "\n".join(text), 0
+    if a.cmd == "job":
+        j = call(state, "/api/job", id=a.job)
+        if j.get("error") == "gone": raise Fail("No such job (finished jobs are forgotten after 10 minutes).")
+        text = [f"{j['id']}  {j['state']}  {j.get('dst', '')}"]
+        if j.get("chunk_sizes"): text.append("chunks: " + ", ".join(map(human, j["chunk_sizes"])))
+        if j.get("hash_total"):
+            for who, k in (("source", "src"), ("copy", "dst")):
+                text.append(f"{who} checked: {human(j.get('hashed_' + k, 0))} of {human(j['hash_total'] / 2)}")
+        text += j.get("errors", []) + j.get("log", [])
+        for r in j.get("results", []):
+            text.append(f"{r['name']}: {r['files']} files, {'ok' if r['ok'] else 'NOT ok'}")
+            for label, key in (("missing", "missing"), ("wrong size", "wrong"), ("content differs", "corrupt")):
+                text += [f"  {label}: {x}" for x in r[key]]
+                if r[key + "_n"] > len(r[key]): text.append(f"  ... {r[key + '_n'] - len(r[key])} more {label}")
+            text += [f"  renamed: {was} -> {now}" for was, now in r.get("renamed", [])]
+        return j, "\n".join(text), 0
     if a.cmd in ("ls", "breakdown"):
         loc, path = parse(a.path)
         if loc == "home": raise Fail("Give a phone: or PC folder.")
@@ -185,7 +206,7 @@ def run(a):
         dst_loc, dst = parse(dest)
         if dst_loc == "home": raise Fail("Pick a destination folder.")
         body = {"action": "copy", "loc": parts[0][0], "path": parts[0][1], "names": [n for _, _, n in parts],
-                "dst_loc": dst_loc, "dst": dst, "chunk_gb": a.chunk_gb, "check": not a.no_check}
+                "dst_loc": dst_loc, "dst": dst, "chunk_gb": a.chunk_gb, "chunk_count": a.chunks, "check": not a.no_check}
     out = call(state, "/api/agent/do", body)
     if not out["ok"]:
         return out, "not done: " + out.get("why", ""), 1
@@ -209,11 +230,14 @@ def main(argv=None):
     for n in ("ls", "breakdown", "open"): add(n).add_argument("path")
     s = add("select"); s.add_argument("path", help="folder"); s.add_argument("names", nargs="+")
     c = add("copy"); c.add_argument("paths", nargs="+", help="SOURCE... DESTINATION_FOLDER")
-    c.add_argument("--chunk-gb", type=int, default=0, choices=[0, 1, 5, 10, 20, 50])
+    how = c.add_mutually_exclusive_group()
+    how.add_argument("--chunk-gb", type=float, default=0, help="chunks of this many GB; the last takes the remainder")
+    how.add_argument("--chunks", type=int, default=0, help="this many chunks, as even as whole files allow")
     c.add_argument("--no-check", action="store_true", help="skip comparing file contents afterwards")
     c.add_argument("--wait", action="store_true")
     for n in ("watch", "wait"): add(n).add_argument("job", nargs="?")
     add("cancel").add_argument("job")
+    add("job").add_argument("job")
     add("say").add_argument("text", nargs="+")
     add("inbox").add_argument("--all", action="store_true")
     a = ap.parse_args(argv)

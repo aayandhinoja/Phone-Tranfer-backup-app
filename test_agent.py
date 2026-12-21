@@ -47,7 +47,66 @@ def read(path):
     with open(path) as f: return f.read()
 
 
+def chunks_disk_and_names():
+    gb = 1024 ** 3
+    item = lambda *sizes: {"src_map": {f"{i:03}": int(x * gb) for i, x in enumerate(sizes)}, "todo": [f"{i:03}" for i in range(len(sizes))]}
+    sizes = lambda plan, **kw: [round(pt.chunk_bytes(c) / gb, 2) for c in pt.make_chunks(plan, **kw)]
+    small = [item(*[0.5] * 10), item(*[0.5] * 40)]   # 25 GB in two selected folders
+    assert sizes(small, chunk_gb=10) == [10, 10, 5]
+    assert sizes(small, count=2) == [12.5, 12.5]
+    assert sizes([item(1, 14, 2)], chunk_gb=10) == [3, 14]     # a big file is not split; true sizes
+    assert sizes([item(1, 2)], count=9) == [2, 1]              # never more chunks than files
+    print("chunking: ok")
+
+    path = os.path.join(TMP, "raw.bin")
+    with open(path, "wb") as f: f.write(os.urandom(3 * 1024 * 1024 + 123))
+    with pt.open_uncached(path) as f:
+        try: f.read(100); raise AssertionError("read was buffered")
+        except OSError: pass   # only an unbuffered handle refuses an unaligned read
+    job = dict(cancel=False, hashed=0, hashed_dst=0, busy_dst=0, cached_reads=0)
+    with open(path, "rb") as f: want = pt.hashlib.sha256(f.read()).hexdigest()
+    assert pt.hash_files(job, "pc", [(path, 0)], "sha256", "dst")[path] == want
+    assert job["hashed_dst"] == os.path.getsize(path) and job["cached_reads"] == 0
+    print("disk read: ok")
+
+    # a pretend phone (only the adb-facing functions are replaced) holding names Windows can't keep
+    phone = {"a.": b"one", "a": b"four", "dir./x": b"xx", "dir/x": b"yyy", "Q?.txt": b"q", "ok.txt": b"fine"}
+    names = pt.win_names(phone)
+    assert names["a"] == "a" and names["a."] != "a" and len({n.casefold() for n in names.values()}) == len(phone), names
+    real = {k: getattr(pt, k) for k in ("file_map", "is_dir", "exists", "run_procs", "phone_hash_algo")}
+    root = "/sdcard/Docs"
+
+    def fake_run(job, args):
+        if args[1] == "pull":
+            *srcs, target = args[3:]
+            for s in srcs:
+                out = os.path.join(target, s.rsplit("/", 1)[-1]) if os.path.isdir(target) else target
+                with open(out, "wb") as f: f.write(phone[s[len(root) + 1:]])
+            return 0, ""
+        return 0, "\n".join(f"{pt.hashlib.sha256(d).hexdigest()}  {root}/{r}" for r, d in phone.items() if pt.q(f"{root}/{r}") in args[2])
+    try:
+        pt.file_map = lambda loc, p: {r: len(d) for r, d in phone.items()} if loc == "phone" else real["file_map"](loc, p)
+        pt.is_dir = lambda loc, p: p == root if loc == "phone" else real["is_dir"](loc, p)
+        pt.exists = lambda loc, p: True if loc == "phone" else real["exists"](loc, p)
+        pt.run_procs, pt.phone_hash_algo = fake_run, lambda: "sha256"
+        for attempt in (1, 2):   # the second run finds everything under the written names
+            job = pt.new_job(kind="backup", src_loc="phone", paths=[root], dst_loc="pc", dst=os.path.join(TMP, "from_phone"), check=True)
+            os.makedirs(job["dst"], exist_ok=True)
+            pt.run_backup(job)
+            assert job["state"] == "done", job
+            res = job["results"][0]
+            assert res["ok"] and res["checked"] and res["renamed_n"] == 3, job
+            assert res["skipped"] == (0 if attempt == 1 else len(phone)), res
+        for r, d in phone.items():
+            with open(os.path.join(TMP, "from_phone", "Docs", *names[r].split("/")), "rb") as f: assert f.read() == d, r
+    finally:
+        for k, v in real.items(): setattr(pt, k, v)
+    pt.JOBS.clear(); pt.LOG.clear(); pt.AGENT.update(seq=0, read=0)
+    print("Windows names: ok")
+
+
 def main():
+    chunks_disk_and_names()
     server, base = start()
     src, dst = os.path.join(TMP, "src", "Holiday"), os.path.join(TMP, "dst")
     put(os.path.join(src, "a.txt"), "alpha"); put(os.path.join(src, "sub", "b.txt"), "bravo")
@@ -86,6 +145,19 @@ def main():
     code, out = cli("inbox")
     assert [m["text"] for m in out["messages"]] == ["only Camera please"], out
     assert cli("inbox")[1]["messages"] == []
+
+    # chunk options and the flagged-file list reach the assistant
+    big = os.path.join(TMP, "chunky")
+    for i in range(6): put(os.path.join(big, f"{i}.txt"), "x" * 1000)
+    code, out = cli("copy", big, dst, "--chunks", "3", "--wait")
+    assert code == 0 and out["jobs"][0]["chunks"] == [2000, 2000, 2000], out
+    code, out = cli("copy", big, os.path.join(TMP, "dst2"), "--chunk-gb", str(2500 / 1024 ** 3), "--wait")
+    assert code == 0 and out["jobs"][0]["chunks"] == [2000, 2000, 2000], out
+    code, job = cli("job", out["job"])
+    assert code == 0 and job["results"][0]["ok"] and job["hashed_src"] == job["hashed_dst"] == 6000, job
+    status, raw = http(base + "/api/plan", pt.TOKEN, {"src_loc": "pc", "paths": [big], "dst_loc": "pc", "dst": os.path.join(TMP, "dst3"), "chunk_gb": 4000 / 1024 ** 3})
+    assert status == 200 and json.loads(raw)["chunks"] == [4000, 2000], raw
+    assert http(base + "/api/plan", pt.AGENT_TOKEN, {})[0] == 403
 
     assert cli("ls", src)[1]["rows"] and cli("breakdown", src)[1]["rows"]
     assert cli("status")[1]["window"] is False

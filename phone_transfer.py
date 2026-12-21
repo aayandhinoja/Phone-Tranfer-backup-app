@@ -5,7 +5,7 @@ Needs: adb.exe in ./platform-tools (or on PATH), USB debugging on the phone, Mic
        pip install Pillow
 The UI (ui.html) runs in an Edge app window; this file is the local backend that talks to
 the phone through ADB and to Windows (Recycle Bin, clipboard, Explorer windows)."""
-import ctypes, hashlib, json, mimetypes, os, secrets, shutil, socket, subprocess, sys, tempfile, threading, time
+import ctypes, hashlib, heapq, json, mimetypes, mmap, msvcrt, os, re, secrets, shutil, socket, subprocess, sys, tempfile, threading, time
 from ctypes import wintypes
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -360,11 +360,14 @@ def job_summary(j):
                 files_done=j.get("files_done", 0), files_total=j.get("files_total", 0),
                 errors=(j["errors"] + j.get("log", []))[-3:], kept=j.get("kept", 0),
                 bad=sum(r["missing_n"] + r["wrong_n"] + r["corrupt_n"] for r in res),
+                renamed=sum(r.get("renamed_n", 0) for r in res), chunks=j.get("chunk_sizes", []), chunk_i=j.get("chunk_i", 0),
+                sides=[dict(done=j["hashed_" + x], total=j["hash_total"] / 2,
+                            speed=j["hashed_" + x] / j["busy_" + x] if j["busy_" + x] else 0) for x in ("src", "dst")] if hashing else [],
                 finished=bool(j["finished_at"]))
 
 
 # ------------------------------------------------------------ agent mode (agent_cli.py drives the window)
-AGENT_GET = {"/api/status", "/api/list", "/api/breakdown", "/api/agent/state", "/api/agent/inbox", "/api/agent/du"}
+AGENT_GET = {"/api/job", "/api/status", "/api/list", "/api/breakdown", "/api/agent/state", "/api/agent/inbox", "/api/agent/du"}
 AGENT_POST = {"/api/agent/do", "/api/breakdown", "/api/breakdown_stop"}   # nothing that deletes, moves, renames or opens
 AG = threading.Condition()
 LOG = []   # activity feed: {seq, t, who: assistant|you|app, kind, text}
@@ -469,7 +472,7 @@ def do_direct(a):
     if a["action"] == "copy":
         if a["dst_loc"] == "pc": os.makedirs(a["dst"], exist_ok=True)
         job = new_job(kind="backup", src_loc=a["loc"], paths=[pjoin(a["loc"], a["path"], n) for n in a["names"]],
-                      dst_loc=a["dst_loc"], dst=a["dst"], chunk_gb=a.get("chunk_gb", 0), dst_title=a["dst"],
+                      dst_loc=a["dst_loc"], dst=a["dst"], chunk_gb=a.get("chunk_gb", 0), chunk_count=a.get("chunk_count", 0), dst_title=a["dst"],
                       check=a.get("check", True), by="assistant", keep=True)
         threading.Thread(target=run_backup, args=(job,), daemon=True).start()
         return {"ok": True, "shown": False, "job": job["id"]}
@@ -543,37 +546,83 @@ def run_procs(job, args):
     return p.returncode, out
 
 
-def copy_files(job, src_loc, src_root, dst_loc, dst_root, rels, src_is_file):
+def win_names(rels):
+    """{rel: the rel Windows will really hold}. Windows drops trailing dots and spaces and refuses some names;
+    change only those, and never let two different names end up as one file or folder."""
+    kids = {}   # original folder -> names directly inside it
+    for r in rels:
+        parts = r.split("/")
+        for i, n in enumerate(parts):
+            kids.setdefault("/".join(parts[:i]), set()).add(n)
+
+    def legal(n):
+        t = re.sub(r'[<>:"\\|?*\x00-\x1f]', "_", n).rstrip(". ") or "_"
+        return "_" + t if re.fullmatch(r"(?i)(con|prn|aux|nul|com\d|lpt\d)(\..*)?", t) else t
+
+    new = {}
+    for folder, names in kids.items():
+        taken = set()
+        for n in sorted(names, key=lambda n: (legal(n) != n, n)):   # names that need no change keep theirs
+            t, k = legal(n), 2
+            stem, dot, ext = t.rpartition(".")
+            while t.casefold() in taken:
+                t = f"{stem} ({k}).{ext}" if dot and stem else f"{legal(n)} ({k})"; k += 1
+            taken.add(t.casefold())
+            new[folder, n] = t
+    out = {}
+    for r in rels:
+        parts = r.split("/")
+        out[r] = "/".join(new["/".join(parts[:i]), n] for i, n in enumerate(parts))
+    return out
+
+
+def dst_path(job, it, r):
+    """Where source file r of plan item it is (to be) at the destination."""
+    if it["single"]:
+        return pjoin(job["dst_loc"], job["dst"], it["dname"])
+    d = it["names"][r]
+    return pjoin(job["dst_loc"], it["dst_root"], d.replace("/", "\\") if job["dst_loc"] == "pc" else d)
+
+
+def copy_files(job, it, rels):
     """Copy the given relative files, grouped per folder so each adb call moves many files."""
     from concurrent.futures import ThreadPoolExecutor
-    groups = {}
+    src_loc, dst_loc = job["src_loc"], job["dst_loc"]
+    src_root, dst_root, src_is_file = it["path"], it["dst_root"], it["single"]
+    groups, renamed = {}, []
     for r in rels:
-        groups.setdefault(r.rsplit("/", 1)[0] if "/" in r else "", []).append(r)
+        written = it["dname"] if src_is_file else it["names"][r].rsplit("/", 1)[-1]
+        if written != (it["name"] if src_is_file else r.rsplit("/", 1)[-1]):
+            renamed.append(r)
+        else:
+            groups.setdefault(r.rsplit("/", 1)[0] if "/" in r else "", []).append(r)
     batches = []
     for d, files in groups.items():
         cur, length = [], 0
         for r in files:
             if cur and (length > 20000 or len(cur) >= 200):
-                batches.append((d, cur)); cur, length = [], 0
+                batches.append((d, cur, None)); cur, length = [], 0
             cur.append(r); length += len(r) + len(src_root) + 4
-        if cur: batches.append((d, cur))
+        if cur: batches.append((d, cur, None))
+    batches += [(None, [r], dst_path(job, it, r)) for r in renamed]
 
     def src_of(r):
         return src_root if src_is_file else pjoin(src_loc, src_root, r.replace("/", "\\") if src_loc == "pc" else r)
 
-    def dst_dir(d):
-        if not d: return dst_root
-        return pjoin(dst_loc, dst_root, d.replace("/", "\\") if dst_loc == "pc" else d)
+    def dst_dir(r):
+        if src_is_file: return dst_root
+        p = dst_path(job, it, r)
+        return os.path.dirname(p) if dst_loc == "pc" else p.rsplit("/", 1)[0]
 
     def do(batch):
-        d, files = batch
+        d, files, exact = batch   # exact: the full destination name, for a file Windows would rename
         if job["cancel"]: raise InterruptedError("Cancelled")
-        target = dst_dir(d)
+        target = dst_dir(files[0])
         srcs = [src_of(r) for r in files]
         if dst_loc == "pc": os.makedirs(target, exist_ok=True)
         else: sh(f"mkdir -p {q(target)}")
         if src_loc == "phone" and dst_loc == "pc":
-            code, out = run_procs(job, [ADB, "pull", "-a", *srcs, target])
+            code, out = run_procs(job, [ADB, "pull", "-a", *srcs, exact or target])
         elif src_loc == "pc" and dst_loc == "phone":
             code, out = run_procs(job, [ADB, "push", *srcs, target + "/"])
         elif src_loc == dst_loc == "phone":
@@ -582,7 +631,7 @@ def copy_files(job, src_loc, src_root, dst_loc, dst_root, rels, src_is_file):
             code, out = 0, ""
             for x in srcs:
                 if job["cancel"]: raise InterruptedError("Cancelled")
-                shutil.copy2(x, os.path.join(target, os.path.basename(x)))
+                shutil.copy2(x, exact or os.path.join(target, os.path.basename(x)))
         if code:
             job["log"].append(out.strip().splitlines()[-1] if out.strip() else "copy failed")
         job["files_done"] += len(files)
@@ -603,20 +652,45 @@ def phone_hash_algo():
     raise OSError("The phone has neither sha256sum nor md5sum, so file contents can't be checked.")
 
 
-def hash_files(job, loc, items, algo):
-    """{path: hex digest, or None if it couldn't be read} for [(path, size)]; counts bytes into job['hashed']."""
+def open_uncached(path):
+    """Open a PC file so reads come from the drive, not Windows' memory cache: a just-written file would
+    otherwise be "checked" against the copy still in RAM. None if this filesystem can't do that."""
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                                wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    # read, share everything, existing file, NO_BUFFERING | SEQUENTIAL_SCAN
+    h = k32.CreateFileW(path, 0x80000000, 7, None, 3, 0x20000000 | 0x08000000, None)
+    if h == wintypes.HANDLE(-1).value:
+        err = ctypes.get_last_error()
+        if err in (1, 50, 87): return None   # not supported here
+        raise OSError(err, ctypes.FormatError(err), path)
+    return os.fdopen(msvcrt.open_osfhandle(h, os.O_RDONLY | os.O_BINARY), "rb", buffering=0)
+
+
+def hash_files(job, loc, items, algo, side):
+    """{path: hex digest, or None if it couldn't be read} for [(path, size)].
+    side is "src" or "dst": bytes go into job['hashed_'+side] and reading time into job['busy_'+side]."""
+    def count(n, since):
+        with _hash_lock:
+            job["hashed"] += n; job["hashed_" + side] += n; job["busy_" + side] += time.time() - since
     out = {}
     if loc == "pc":
+        buf = mmap.mmap(-1, 1 << 20)   # page-aligned, as unbuffered reads require
+        view = memoryview(buf)
         for p, _ in items:
             h = hashlib.new(algo)
             try:
-                with open(p, "rb") as f:
+                t = time.time()
+                f = open_uncached(p)
+                if f is None:
+                    job["cached_reads"] += 1; f = open(p, "rb", buffering=0)
+                with f:
                     while True:
                         if job["cancel"]: raise InterruptedError("Cancelled")
-                        b = f.read(1 << 20)
-                        if not b: break
-                        h.update(b)
-                        with _hash_lock: job["hashed"] += len(b)
+                        n = f.readinto(buf)
+                        h.update(view[:n]); count(n, t); t = time.time()
+                        if n < len(buf): break   # end of file (another unaligned read would fail)
                 out[p] = h.hexdigest()
             except OSError:
                 out[p] = None
@@ -628,12 +702,13 @@ def hash_files(job, loc, items, algo):
         while i < len(items) and len(batch) < 100 and length < 12000:
             batch.append(items[i]); length += len(items[i][0]) + 3; i += 1
         if job["cancel"]: raise InterruptedError("Cancelled")
+        t = time.time()
         code, o = run_procs(job, [ADB, "shell", f"{algo}sum " + " ".join(q(p) for p, _ in batch)])
         want = {p for p, _ in batch}
         for line in o.splitlines():
             h, _, name = line.rstrip("\r").partition("  ")
             if len(h) == hexlen and name in want: out[name] = h
-        with _hash_lock: job["hashed"] += sum(sz for _, sz in batch)
+        count(sum(sz for _, sz in batch), t)
     return out
 
 
@@ -643,129 +718,186 @@ def content_mismatches(job, it, rels, algo):
     def at(loc, root, r):
         return pjoin(loc, root, r.replace("/", "\\") if loc == "pc" else r)
     src_p = {r: it["path"] if it["single"] else at(src_loc, it["path"], r) for r in rels}
-    dst_p = {r: pjoin(dst_loc, job["dst"], it["name"]) if it["single"] else at(dst_loc, it["dst_root"], r) for r in rels}
+    dst_p = {r: dst_path(job, it, r) for r in rels}
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(max_workers=2) as ex:   # read both sides at once
-        fs = ex.submit(hash_files, job, src_loc, [(src_p[r], it["src_map"][r]) for r in rels], algo)
-        fd = ex.submit(hash_files, job, dst_loc, [(dst_p[r], it["src_map"][r]) for r in rels], algo)
+        fs = ex.submit(hash_files, job, src_loc, [(src_p[r], it["src_map"][r]) for r in rels], algo, "src")
+        fd = ex.submit(hash_files, job, dst_loc, [(dst_p[r], it["src_map"][r]) for r in rels], algo, "dst")
         hs, hd = fs.result(), fd.result()
     return [r for r in rels if hs.get(src_p[r]) is None or hs.get(src_p[r]) != hd.get(dst_p[r])]
+
+
+def scan_plan(job):
+    """What each selected file/folder holds, the names it gets at the destination, and what is still to copy."""
+    src_loc, dst_loc, dst = job["src_loc"], job["dst_loc"], job["dst"]
+    plan = []
+    if src_loc == dst_loc:
+        inside = [pbase(src_loc, p) for p in job["paths"] if same_or_inside(src_loc, p, dst)]
+        if inside:
+            raise ValueError(f"Can't copy “{inside[0]}” into itself. Pick a folder outside it.")
+    fold = str.casefold if dst_loc == "pc" else str
+    tops = [pbase(src_loc, p) for p in job["paths"]]
+    top_names = win_names(tops) if dst_loc == "pc" else {n: n for n in tops}
+    for p in job["paths"]:
+        if job["cancel"]: raise InterruptedError("Cancelled")
+        name = pbase(src_loc, p)
+        dname = top_names[name]
+        job["name"] = name
+        src_map = file_map(src_loc, p)
+        if job.get("only") is not None:   # one half of a folder split across two drives
+            src_map = {r: sz for r, sz in src_map.items() if r in job["only"]}
+        single = len(src_map) == 1 and not is_dir(src_loc, p)
+        if job.get("keep") and single and is_dir(dst_loc, pjoin(dst_loc, dst, dname)):
+            raise ValueError(f"There's already a folder called “{dname}” at the destination.")
+        dst_root = dst if single else pjoin(dst_loc, dst, dname)
+        names = win_names(src_map) if dst_loc == "pc" and not single else {r: r for r in src_map}
+        found = file_map(dst_loc, pjoin(dst_loc, dst, dname))   # exact sizes, for files and folders
+        if single and found: found = {name: next(iter(found.values()))}
+        have = {fold(r): sz for r, sz in found.items()}
+        at = lambda r: fold(r if single else names[r])
+        todo = [r for r, sz in src_map.items() if have.get(at(r)) != sz]     # same size already there = done (resume)
+        if job.get("keep"):   # started by the assistant: never write over a file that is already there
+            job["kept"] += sum(at(r) in have for r in todo)
+            todo = [r for r in todo if at(r) not in have]
+            if any(x["name"].casefold() == name.casefold() for x in plan):
+                raise ValueError(f"Two selected items are both called “{name}”; copy them one at a time.")
+        if single:
+            renamed = [[name, dname]] if name != dname else []
+        else:
+            renamed = [[f"{name}/{r}", f"{dname}/{d}"] for r, d in sorted(names.items()) if r != d or name != dname]
+        plan.append(dict(path=p, name=name, dname=dname, names=names, renamed=renamed, single=single,
+                         dst_root=dst_root, src_map=src_map, todo=todo, skipped=len(src_map) - len(todo)))
+        job["total"] += sum(src_map[r] for r in todo); job["files_total"] += len(todo)
+    return plan
+
+
+def make_chunks(plan, chunk_gb=0, count=0):
+    """[[(item, rels), ...], ...], one inner list per chunk; chunks run across items. Files are never split.
+    chunk_gb: fill each chunk up to that size, the last takes the remainder. count: that many, as even as possible."""
+    files = [(it["src_map"][r], i, r) for i, it in enumerate(plan) for r in sorted(it["todo"])]
+    bins = []   # [bytes, order, [(i, rel)]]
+    if count:
+        bins = [[0, k, []] for k in range(min(count, len(files)))]
+        heap = list(bins)
+        for sz, i, r in sorted(files, key=lambda f: -f[0]):   # biggest first, each into the lightest chunk
+            b = heapq.heappop(heap); b[0] += sz; b[2].append((i, r)); heapq.heappush(heap, b)
+    else:
+        cap = chunk_gb * 1024 ** 3
+        for sz, i, r in files:
+            # shortcut: only the last 8 chunks are offered a file, so 100k files stay quick
+            b = next((b for b in bins[-8:] if b[0] + sz <= cap), None)
+            if not b:
+                b = [0, len(bins), []]; bins.append(b)
+            b[0] += sz; b[2].append((i, r))
+    out = []
+    for _, _, members in bins:
+        parts = {}
+        for i, r in sorted(members): parts.setdefault(i, []).append(r)
+        if parts: out.append([(plan[i], rels) for i, rels in parts.items()])
+    return out
+
+
+def chunk_bytes(chunk):
+    return sum(it["src_map"][r] for it, rels in chunk for r in rels)
+
+
+PLAN_CACHE = {}
+
+
+def preview_chunks(b):
+    """The chunk sizes a copy with these settings would have, for the Copy to... window."""
+    key = json.dumps([b[k] for k in ("src_loc", "paths", "dst_loc", "dst")] + [bool(b.get("keep"))])
+    hit = PLAN_CACHE.get(key)
+    if not hit or time.time() - hit[0] > 60:   # dragging the slider must not rescan the phone
+        job = dict(b, cancel=False, total=0, files_total=0, kept=0, name="", only=None)
+        plan = scan_plan(job)
+        PLAN_CACHE.clear()
+        hit = PLAN_CACHE[key] = (time.time(), plan)
+    plan = hit[1]
+    gb, count = float(b.get("chunk_gb") or 0), int(b.get("chunk_count") or 0)
+    chunks = make_chunks(plan, gb, count) if gb > 0 or count > 0 else []
+    return {"chunks": [chunk_bytes(c) for c in chunks], "files": sum(len(it["todo"]) for it in plan),
+            "total": sum(it["src_map"][r] for it in plan for r in it["todo"])}
 
 
 def run_backup(job):
     """Scan -> copy (whole or in chunks) -> verify sizes -> check contents, for each selected file/folder."""
     src_loc, dst_loc, dst = job["src_loc"], job["dst_loc"], job["dst"]
-    chunk = int(float(job.get("chunk_gb") or 0) * 1024 ** 3)
+    chunk_gb, count = float(job.get("chunk_gb") or 0), int(job.get("chunk_count") or 0)
+    chunking = chunk_gb > 0 or count > 0
     check = job.get("check", True)
-    job.update(procs=set(), log=[], files_done=0, results=[], chunk_i=0, chunk_n=0, files_total=0,
-               hashed=0, hash_total=0, hash_algo="", note="", t_hash=0, kept=0)
+    job.update(procs=set(), log=[], files_done=0, results=[], chunk_i=0, chunk_n=0, chunk_sizes=[], files_total=0,
+               hashed=0, hash_total=0, hash_algo="", note="", t_hash=0, kept=0, cached_reads=0,
+               hashed_src=0, hashed_dst=0, busy_src=0, busy_dst=0)
     try:
         algo = "sha256"
         if check and "phone" in (src_loc, dst_loc):
             algo = phone_hash_algo()
         job["hash_algo"] = algo
-        plan = []
         job["state"] = "scanning"
-        if src_loc == dst_loc:
-            inside = [pbase(src_loc, p) for p in job["paths"] if same_or_inside(src_loc, p, dst)]
-            if inside:
-                raise ValueError(f"Can't copy “{inside[0]}” into itself. Pick a folder outside it.")
-        for p in job["paths"]:
+        plan = scan_plan(job)
+        chunks = make_chunks(plan, chunk_gb, count) if chunking else [[(it, sorted(it["todo"]))] for it in plan if it["todo"]]
+        sizes = [chunk_bytes(c) for c in chunks] if chunking else []
+        job.update(state="copying", chunk_sizes=sizes, chunk_n=len(sizes), t0=time.time())
+        for ci, chunk in enumerate(chunks):
             if job["cancel"]: raise InterruptedError("Cancelled")
-            name = pbase(src_loc, p)
-            job["name"] = name
-            src_map = file_map(src_loc, p)
-            if job.get("only") is not None:   # one half of a folder split across two drives
-                src_map = {r: sz for r, sz in src_map.items() if r in job["only"]}
-            single = len(src_map) == 1 and not is_dir(src_loc, p)
-            if job.get("keep") and single and is_dir(dst_loc, pjoin(dst_loc, dst, name)):
-                raise ValueError(f"There's already a folder called “{name}” at the destination.")
-            dst_root = dst if single else pjoin(dst_loc, dst, name)
-            have = file_map(dst_loc, pjoin(dst_loc, dst, name))   # exact sizes, for files and folders
-            todo = [r for r, sz in src_map.items() if have.get(r) != sz]     # same size already there = done (resume)
-            if job.get("keep"):   # started by the assistant: never write over a file that is already there
-                fold = str.casefold if dst_loc == "pc" else str
-                there = {fold(r) for r in have}
-                job["kept"] += sum(fold(r) in there for r in todo)
-                todo = [r for r in todo if fold(r) not in there]
-                if any(x["name"].casefold() == name.casefold() for x in plan):
-                    raise ValueError(f"Two selected items are both called “{name}”; copy them one at a time.")
-            plan.append(dict(path=p, name=name, single=single, dst_root=dst_root, src_map=src_map, todo=todo,
-                             skipped=len(src_map) - len(todo)))
-            job["total"] += sum(src_map[r] for r in todo); job["files_total"] += len(todo)
-        # split the work into chunks of about chunk bytes (one chunk if chunking is off)
-        chunks = []
-        for it in plan:
-            cur, cur_b = [], 0
-            for r in sorted(it["todo"]):
-                sz = it["src_map"][r]
-                if chunk and cur and cur_b + sz > chunk:
-                    chunks.append((it, cur)); cur, cur_b = [], 0
-                cur.append(r); cur_b += sz
-            if cur: chunks.append((it, cur))
-        job.update(state="copying", chunk_n=len(chunks), t0=time.time())
-        for ci, (it, rels) in enumerate(chunks):
-            if job["cancel"]: raise InterruptedError("Cancelled")
-            job.update(chunk_i=ci, name=it["name"])
-            chunk_bytes = sum(it["src_map"][r] for r in rels)
+            job.update(chunk_i=ci)
+            size = chunk_bytes(chunk)
             stop = threading.Event()
-            watch_root = pjoin(dst_loc, dst, it["name"])
-            if dst_loc == "pc":
-                targets = [watch_root] if it["single"] else [os.path.join(it["dst_root"], *r.split("/")) for r in rels]
-                base0 = 0
-            else:
-                base0 = bytes_at(dst_loc, watch_root) if exists(dst_loc, watch_root) else 0
+            roots = [pjoin(dst_loc, dst, it["dname"]) for it, _ in chunk]
+            targets = [dst_path(job, it, r) for it, rels in chunk for r in rels] if dst_loc == "pc" else []
+            base0 = 0 if dst_loc == "pc" else sum(bytes_at(dst_loc, x) for x in roots if exists(dst_loc, x))
 
-            def watch(base0=base0, cap=chunk_bytes, root=watch_root):
+            def watch(base0=base0, cap=size, roots=roots, targets=targets, stop=stop):
                 while not stop.wait(1.5):
                     try:
                         if dst_loc == "pc":   # stat only the files this chunk is writing
                             got = sum(os.path.getsize(t) for t in targets if os.path.exists(t))
-                        else:                 # one du call on the phone
-                            got = bytes_at(dst_loc, root) - base0
+                        else:                 # du on the phone
+                            got = sum(bytes_at(dst_loc, x) for x in roots) - base0
                         job["cur"] = max(0, min(got, cap))
                     except OSError: pass
             threading.Thread(target=watch, daemon=True).start()
             try:
-                whole = (not chunk and job.get("only") is None and len(rels) == len(it["src_map"]) and not it["single"]
-                         and not exists(dst_loc, it["dst_root"]))
-                if whole:   # nothing there yet: one adb call for the whole folder is fastest
-                    code, out = run_procs(job, [ADB, "pull", "-a", it["path"], it["dst_root"]] if src_loc == "phone" and dst_loc == "pc"
-                                          else [ADB, "push", it["path"], it["dst_root"]] if src_loc == "pc" and dst_loc == "phone"
-                                          else [ADB, "shell", f"cp -rp {q(it['path'])} {q(it['dst_root'])}"] if src_loc == dst_loc == "phone"
-                                          else ["cmd", "/c", "exit", "0"])
-                    if src_loc == dst_loc == "pc":
-                        shutil.copytree(it["path"], it["dst_root"], dirs_exist_ok=True)
-                    if code: job["log"].append(out.strip().splitlines()[-1] if out.strip() else "copy failed")
-                    job["files_done"] += len(rels)
-                else:
-                    src_root = it["path"]
-                    copy_files(job, src_loc, src_root, dst_loc, it["dst_root"], rels, it["single"])
+                for it, rels in chunk:
+                    job["name"] = it["name"]
+                    whole = (not chunking and job.get("only") is None and len(rels) == len(it["src_map"]) and not it["single"]
+                             and not it["renamed"] and not exists(dst_loc, it["dst_root"]))
+                    if whole:   # nothing there yet: one adb call for the whole folder is fastest
+                        code, out = run_procs(job, [ADB, "pull", "-a", it["path"], it["dst_root"]] if src_loc == "phone" and dst_loc == "pc"
+                                              else [ADB, "push", it["path"], it["dst_root"]] if src_loc == "pc" and dst_loc == "phone"
+                                              else [ADB, "shell", f"cp -rp {q(it['path'])} {q(it['dst_root'])}"] if src_loc == dst_loc == "phone"
+                                              else ["cmd", "/c", "exit", "0"])
+                        if src_loc == dst_loc == "pc":
+                            shutil.copytree(it["path"], it["dst_root"], dirs_exist_ok=True)
+                        if code: job["log"].append(out.strip().splitlines()[-1] if out.strip() else "copy failed")
+                        job["files_done"] += len(rels)
+                    else:
+                        copy_files(job, it, rels)
             finally:
                 stop.set()
-            job["done"] += chunk_bytes; job["cur"] = 0
-            if chunk:   # check this chunk landed before moving on; retry anything missing once
+            job["done"] += size; job["cur"] = 0
+            if chunking:   # check this chunk landed before moving on; retry anything missing once
                 job["state"] = "verifying chunk"
-                got = file_map(dst_loc, it["dst_root"] if not it["single"] else pjoin(dst_loc, dst, it["name"]))
-                if it["single"]: got = {it["name"]: got.get(it["name"], next(iter(got.values()), None))}
-                bad = [r for r in rels if got.get(r) != it["src_map"][r]]
-                if bad:
-                    copy_files(job, src_loc, it["path"], dst_loc, it["dst_root"], bad, it["single"])
+                for it, rels in chunk:
+                    got = sizes_at_dst(job, it)
+                    bad = [r for r in rels if got.get(r) != it["src_map"][r]]
+                    if bad:
+                        copy_files(job, it, bad)
                 job["state"] = "copying"
         # final verification: every source file must be at the destination with the same size
         job["state"] = "verifying"
         checks = []
         for it in plan:
-            target = pjoin(dst_loc, dst, it["name"])
-            got = file_map(dst_loc, target)
-            if it["single"]:
-                got = {it["name"]: next(iter(got.values()), None)} if got else {}
+            target = pjoin(dst_loc, dst, it["dname"])
+            got = sizes_at_dst(job, it)
             missing = [r for r in it["src_map"] if r not in got]
             wrong = [r for r in it["src_map"] if r in got and got[r] != it["src_map"][r]]
             res = dict(name=it["name"], target=target, files=len(it["src_map"]),
                        bytes=sum(it["src_map"].values()), skipped=it["skipped"],
-                       missing=missing[:50], missing_n=len(missing),
-                       wrong=wrong[:50], wrong_n=len(wrong), checked=False,
+                       missing=missing[:500], missing_n=len(missing),
+                       wrong=wrong[:500], wrong_n=len(wrong), checked=False,
+                       renamed=it["renamed"][:500], renamed_n=len(it["renamed"]),
                        corrupt=[], corrupt_n=0, fixed_n=0, ok=not missing and not wrong)
             job["results"].append(res)
             if check:   # only files that are there at the right size can be compared by content
@@ -781,14 +913,14 @@ def run_backup(job):
                 if redo:   # changed in transit (or an old same-size file that differs): copy again once, then re-check
                     job["note"] = f"Copying {len(redo):,} changed file{'s' if len(redo) != 1 else ''} again…"
                     files_done = job["files_done"]
-                    copy_files(job, src_loc, it["path"], dst_loc, it["dst_root"], redo, it["single"])
+                    copy_files(job, it, redo)
                     job["files_done"] = files_done
                     job["note"] = ""
                     job["hash_total"] += sum(2 * it["src_map"][r] for r in redo)
                     still = content_mismatches(job, it, redo, algo)
                     fixed = len(redo) - len(still)
                     bad = [r for r in bad if r not in redo] + still
-                res.update(checked=True, corrupt=bad[:50], corrupt_n=len(bad), fixed_n=fixed,
+                res.update(checked=True, corrupt=bad[:500], corrupt_n=len(bad), fixed_n=fixed,
                            ok=res["ok"] and not bad)
         job["state"] = "done"
     except InterruptedError:
@@ -802,10 +934,26 @@ def run_backup(job):
     ok = job["state"] == "done" and all(r["ok"] for r in job["results"])
     note("app", "job", f"Copy to {dst}: " + ("copied and checked" if ok else "finished with problems" if job["state"] == "done" else job["state"])
          + (f"; {job['kept']} different file(s) already there were left alone" if job["kept"] else ""))
+    renamed = [x for r in job["results"] for x in r["renamed"]]
+    if renamed:
+        n = sum(r["renamed_n"] for r in job["results"])
+        note("app", "job", f"Windows can't keep {n} name(s), so they were saved as: "
+             + "; ".join(f"{a} → {b}" for a, b in renamed[:20]) + (f"; and {n - 20} more" if n > 20 else ""))
     if job["state"] != "done":   # don't leave adb running after a cancel or failure
         for p in list(job["procs"]):
             try: p.kill()
             except OSError: pass
+
+
+def sizes_at_dst(job, it):
+    """{source rel: size found at the destination}, looking under the names the files were written as."""
+    dst_loc = job["dst_loc"]
+    got = file_map(dst_loc, pjoin(dst_loc, job["dst"], it["dname"]))
+    if it["single"]:
+        return {it["name"]: next(iter(got.values()))} if got else {}
+    fold = str.casefold if dst_loc == "pc" else str
+    have = {fold(r): sz for r, sz in got.items()}
+    return {r: have[fold(d)] for r, d in it["names"].items() if fold(d) in have}
 
 
 # ============================================================ cache: thumbnails / raw phone files
@@ -968,7 +1116,7 @@ class Handler(BaseHTTPRequestHandler):
                 note("you", "note", str(b["text"])[:2000]); return self.js({"ok": True})
             if u.path == "/api/backup":
                 job = new_job(kind="backup", src_loc=b["src_loc"], paths=b["paths"], dst_loc=b["dst_loc"],
-                              dst=b["dst"], chunk_gb=b.get("chunk_gb", 0), dst_title=b.get("dst_title", ""),
+                              dst=b["dst"], chunk_gb=b.get("chunk_gb", 0), chunk_count=b.get("chunk_count", 0), dst_title=b.get("dst_title", ""),
                               check=b.get("check", True))
                 if b.get("agent"):   # the window pressing "Copy here" for the assistant
                     job.update(by="assistant", keep=True, check=b["agent"].get("check", True))
@@ -980,9 +1128,12 @@ class Handler(BaseHTTPRequestHandler):
                 old = JOBS.get(b["id"])
                 if not old:
                     return self.js({"error": "gone", "message": "That copy is too old to repeat. Start it again from Breakdown storage."}, 410)
-                job = new_job(**{k: old.get(k) for k in ("kind", "src_loc", "paths", "dst_loc", "dst", "chunk_gb", "dst_title", "only", "check")})
+                job = new_job(**{k: old.get(k) for k in ("kind", "src_loc", "paths", "dst_loc", "dst", "chunk_gb", "chunk_count", "dst_title", "only", "check")})
                 threading.Thread(target=run_backup, args=(job,), daemon=True).start()
                 return self.js({"id": job["id"]})
+            if u.path == "/api/plan":
+                try: return self.js(preview_chunks(b))
+                except ValueError as e: return self.js({"error": "plan", "message": str(e)}, 400)
             if u.path == "/api/split_backup":
                 # Back up one PC folder across two drives: fill the first, put the rest on the second.
                 src, dsts = b["path"], b["dsts"]

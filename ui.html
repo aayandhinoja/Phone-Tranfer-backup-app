@@ -228,10 +228,17 @@ select { background: var(--field); color: var(--text); border: 1px solid var(--l
 .bar i { position: absolute; inset: 0 auto 0 0; background: var(--accent); border-radius: 3px; transition: width .4s; }
 .bar.ind i { width: 30% !important; animation: slide 1.2s ease-in-out infinite; }
 @keyframes slide { from { left: -30%; } to { left: 100%; } }
-.chunks { display: flex; gap: 3px; margin-top: 10px; }
-.chunks span { flex: 1; height: 4px; border-radius: 2px; background: var(--line2); }
-.chunks span.d { background: var(--ok); }
-.chunks span.c { background: var(--accent); }
+.chunks { display: flex; flex-wrap: wrap; gap: 3px; margin-top: 10px; max-height: 66px; overflow: auto; }
+.chunks span { flex: 1; min-width: 62px; text-align: center; padding: 1px 4px; font-size: 11px; color: var(--dim);
+               border-bottom: 4px solid var(--line2); white-space: nowrap; }
+.chunks span.d { border-color: var(--ok); }
+.chunks span.c { border-color: var(--accent); color: var(--text); font-weight: 600; }
+.chunks:empty { display: none; }
+.opts .chunks { width: 100%; margin: 0; }
+.opts input[type=range] { width: 180px; accent-color: var(--accent); }
+.opts input[type=number] { width: 80px; background: var(--field); color: var(--text); border: 1px solid var(--line2); border-radius: 4px; height: 28px; font: inherit; padding: 0 6px; }
+.side { margin-top: 10px; }
+.side div:first-child { display: flex; justify-content: space-between; gap: 10px; margin-bottom: 4px; color: var(--dim); }
 .stepline { display: flex; gap: 14px; margin: 14px 0 4px; color: var(--faint); font-size: 12px; }
 .stepline span.on { color: var(--text); font-weight: 600; }
 .stepline span.ok { color: var(--ok); }
@@ -421,7 +428,8 @@ const S = {
   loc: "home", path: "", back: [], fwd: [], rows: [], sel: new Set(), anchor: null, focus: null,
   sort: { key: "name", dir: 1 }, view: localGet("view", "details"), status: { phone: { state: "none" }, drives: [], folders: [] },
   preview: localGet("preview", "1") === "1", lastDest: JSON.parse(localGet("lastDest", "null")),
-  recentDests: JSON.parse(localGet("recent", "[]")), chunkGb: localGet("chunk", "0"), loadSeq: 0,
+  recentDests: JSON.parse(localGet("recent", "[]")), loadSeq: 0,
+  chunkOn: +localGet("chunk", "0") > 0, chunkGb: +localGet("chunk", "0") || 10, chunkMode: localGet("chunkMode", "gb"), chunkCount: +localGet("chunkCount", "2"),
 };
 function localGet(k, d) { try { return localStorage.getItem("pt." + k) ?? d; } catch { return d; } }
 function localSet(k, v) { try { localStorage.setItem("pt." + k, v); } catch {} }
@@ -888,14 +896,16 @@ async function copyTo() {
       <div><div class="crumbs" id="pcrumbs"></div><div class="recent" id="precent"></div></div>
       <div class="split"><nav class="tree" id="ptree"></nav><div class="flist" id="plist"></div></div>
       <div class="opts">
-        <label class="check"><input type="checkbox" id="pchunk"${+S.chunkGb ? " checked" : ""}> Copy in chunks of</label>
-        <select id="pchunksize">${[1, 5, 10, 20, 50].map(g => `<option value="${g}"${(+S.chunkGb || 10) === g ? " selected" : ""}>${g} GB</option>`).join("")}</select>
-        <span class="muted" id="pchunkhint">Each chunk is checked before the next one starts. If it stops, run it again to carry on.</span>
+        <label class="check"><input type="checkbox" id="pchunk"${S.chunkOn ? " checked" : ""}> Copy in chunks</label>
+        <select id="pmode" aria-label="How to split"><option value="gb">by size (GB)</option><option value="n"${S.chunkMode === "n" ? " selected" : ""}>by number of chunks</option></select>
+        <input type="range" id="prange" aria-label="Chunk setting slider"><input type="number" id="pnum" aria-label="Chunk size in GB, or number of chunks">
+        <div class="chunks" id="pchunks"></div>
+        <span class="muted" id="pchunkhint"></span>
       </div></div>
     <div class="ft"><button class="btn" id="pnew">New folder</button><span style="flex:1"></span>
       <button class="btn go" id="pgo">Copy here</button><button class="btn" id="pcancel">Cancel</button></div>`, "copy");
   S.pick = () => pick; S.setPick = to => { pick = to; draw(); };
-  const draw = () => (S.drawing = drawNow());
+  const draw = () => (S.drawing = drawNow());   // drawNow calls plan(), declared below
   const drawNow = async () => {
     renderCrumbs($("#pcrumbs", m.el), pick.loc, pick.path, (l, p) => { pick = { loc: l, path: p }; draw(); });
     renderTree($("#ptree", m.el), (l, p) => { pick = { loc: l, path: p }; draw(); }, pick);
@@ -904,6 +914,7 @@ async function copyTo() {
     const same = pick.loc === src.loc && pick.path === src.path;
     const inside = pick.loc === src.loc && src.items.find(i => i.dir && (pick.path === i.full || pick.path.startsWith(i.full + (isPC(pick.loc) ? "\\" : "/"))));
     go.disabled = bad || same || !!inside; $("#pnew", m.el).disabled = bad;
+    plan();
     go.textContent = bad ? "Pick a folder" : same ? "Same folder as the source" : inside ? `That's inside “${inside.name}”` : `Copy to ${titleOf(pick.loc, pick.path)}`;
     $("#precent", m.el).innerHTML = S.recentDests.filter(d => d.loc !== "phone" || phoneOK()).map((d, i) =>
       `<button class="chip" data-r="${i}">${d.loc === "phone" ? ICON.phone : ICON.folder}${esc(titleOf(d.loc, d.path))}</button>`).join("");
@@ -926,9 +937,43 @@ async function copyTo() {
       lst.querySelectorAll("[data-d]").forEach(el => el.ondblclick = el.onclick = () => { pick = { loc: pick.loc, path: join(pick.loc, pick.path, dirs[+el.dataset.d].name) }; draw(); });
     } catch (e) { lst.innerHTML = `<div class="empty"><b>Can't open this folder</b>${esc(e.message)}</div>`; }
   };
+  // chunk settings: every chunk's real size is shown before starting (the server plans it like the copy will)
+  const num = $("#pnum", m.el), range = $("#prange", m.el), mode = $("#pmode", m.el), box = $("#pchunk", m.el), hint = $("#pchunkhint", m.el);
+  const forAgent = !!S.agentOpen;   // the assistant's copies leave existing files alone, so its preview does too
+  const chunkArgs = () => !box.checked || !(+num.value > 0) ? {} : mode.value === "n" ? { chunk_count: Math.max(1, Math.round(+num.value)) } : { chunk_gb: +num.value };
+  let planSeq = 0, planT, files = 0;
+  const limits = total => {
+    const n = mode.value === "n";
+    num.min = range.min = n ? 1 : 0.1; num.step = range.step = n ? 1 : 0.1;
+    range.max = n ? Math.max(1, Math.min(files || 50, 50)) : Math.max(0.1, Math.ceil(total / 1024 ** 3 * 10) / 10);
+    if (n && files && +num.value > +range.max) num.value = range.max;   // never more chunks than there are files
+    range.value = num.value;
+  };
+  let total = 100 * 1024 ** 3;
+  const plan = () => {
+    clearTimeout(planT); const seq = ++planSeq, chips = $("#pchunks", m.el);
+    mode.disabled = range.disabled = num.disabled = !box.checked;
+    if (!box.checked || $("#pgo", m.el).disabled) { chips.innerHTML = ""; hint.textContent = box.checked ? "Pick a destination to see the chunks." : "Each chunk is checked before the next one starts."; return; }
+    hint.textContent = "Measuring the chunks…";
+    planT = setTimeout(async () => {
+      let r;
+      try { r = await api("/api/plan", { src_loc: src.loc, paths: src.items.map(i => i.full), dst_loc: pick.loc, dst: pick.path, keep: forAgent, ...chunkArgs() }); }
+      catch (e) { if (seq === planSeq) { chips.innerHTML = ""; hint.textContent = "Couldn't work out the chunks: " + e.message; } return; }
+      if (seq !== planSeq) return;
+      files = r.files; total = r.total; limits(total);
+      chips.innerHTML = r.chunks.map(b => `<span>${human(b)}</span>`).join("");
+      const over = mode.value === "gb" && r.chunks.some(b => b > +num.value * 1024 ** 3);
+      hint.textContent = !r.files ? "Nothing left to copy: it is all there already."
+        : `${r.chunks.length} chunk${r.chunks.length === 1 ? "" : "s"}, ${human(r.total)} to copy.` + (over ? " Files are never split, so a file bigger than the chunk size makes its chunk bigger." : "");
+    }, 250);
+  };
+  const reset = () => { num.value = mode.value === "n" ? S.chunkCount : S.chunkGb; limits(total); plan(); };
+  num.value = mode.value === "n" ? S.chunkCount : S.chunkGb; limits(total);
+  mode.onchange = reset;
+  range.oninput = () => { num.value = range.value; plan(); };
+  num.oninput = () => { range.value = num.value; plan(); };
+  box.onchange = plan;
   draw();
-  const sync = () => { $("#pchunksize", m.el).disabled = !$("#pchunk", m.el).checked; $("#pchunkhint", m.el).style.opacity = $("#pchunk", m.el).checked ? 1 : .5; };
-  $("#pchunk", m.el).onchange = sync; sync();
   $("#pcancel", m.el).onclick = m.close;
   m.scrim.onkeydown = e => { if (e.key === "Escape" && !e.target.closest("input")) m.close(); };
   $("#pnew", m.el).onclick = async () => {
@@ -939,8 +984,11 @@ async function copyTo() {
     } catch (e) { toast(e.message, true); }
   };
   $("#pgo", m.el).onclick = () => {
-    const chunk = $("#pchunk", m.el).checked ? +$("#pchunksize", m.el).value : 0;
-    S.chunkGb = String(chunk); localSet("chunk", S.chunkGb);
+    const chunk = chunkArgs();
+    S.chunkOn = box.checked; S.chunkMode = mode.value;
+    if (chunk.chunk_gb) S.chunkGb = chunk.chunk_gb;
+    if (chunk.chunk_count) S.chunkCount = chunk.chunk_count;
+    localSet("chunk", S.chunkOn ? S.chunkGb : 0); localSet("chunkMode", S.chunkMode); localSet("chunkCount", S.chunkCount);
     S.lastDest = { ...pick }; localSet("lastDest", JSON.stringify(S.lastDest));
     S.recentDests = [{ ...pick }, ...S.recentDests.filter(d => !(d.loc === pick.loc && d.path === pick.path))].slice(0, 5);
     localSet("recent", JSON.stringify(S.recentDests));
@@ -960,7 +1008,7 @@ async function runBackup(src, dst, chunk, jobId, opts = {}) {
   let job;
   if (jobId) job = { id: jobId };
   else {
-    try { job = await api("/api/backup", { src_loc: src.loc, paths: src.items.map(i => i.full), dst_loc: dst.loc, dst: dst.path, chunk_gb: chunk, dst_title: dstTitle, ...(agent ? { agent: { check: agent.check } } : {}) }); }
+    try { job = await api("/api/backup", { src_loc: src.loc, paths: src.items.map(i => i.full), dst_loc: dst.loc, dst: dst.path, ...chunk, dst_title: dstTitle, ...(agent ? { agent: { check: agent.check } } : {}) }); }
     catch (e) { toast("Couldn't start the copy: " + e.message, true); agent?.started(null); return null; }
   }
   let settle; const finished = new Promise(r => settle = r);
@@ -968,7 +1016,7 @@ async function runBackup(src, dst, chunk, jobId, opts = {}) {
       <div class="muted" id="bfrom">From ${esc(displayPath(src.loc, src.path))} &nbsp;→&nbsp; ${esc(displayPath(dst.loc, dst.path))}</div>
       <div class="stepline" id="bsteps"></div>
       <div class="bigpct" id="bpct">Scanning…</div><div class="bar ind" id="bbar"><i style="width:0"></i></div>
-      <div class="chunks" id="bchunks"></div>
+      <div class="chunks" id="bchunks"></div><div id="bsides"></div>
       <div class="kv" style="margin-top:14px;grid-template-columns:110px 1fr" id="bkv"></div></div>
     <div class="ft"><button class="btn" id="bhide">Hide</button><span style="flex:1"></span><button class="btn" id="bcancel">Cancel</button></div>`, "prog");
   if (agent) { m.el.dataset.job = job.id; agent.started(job.id); }
@@ -995,16 +1043,24 @@ async function runBackup(src, dst, chunk, jobId, opts = {}) {
       : hashing ? `Checking contents… ${Math.floor(frac * 100)}%`
       : j.state === "verifying chunk" ? `Checking chunk ${j.chunk_i + 1}…` : `${Math.floor(frac * 100)}% complete`;
     $("#bpct", m.el).textContent = pct;
-    $("#bchunks", m.el).innerHTML = j.chunk_n > 1 ? Array.from({ length: j.chunk_n }, (_, i) => `<span class="${i < j.chunk_i || j.state === "verifying" || hashing || j.state === "done" ? "d" : i === j.chunk_i ? "c" : ""}"></span>`).join("") : "";
+    $("#bchunks", m.el).innerHTML = (j.chunk_sizes || []).map((b, i) => `<span class="${i < j.chunk_i || j.state === "verifying" || hashing || j.state === "done" ? "d" : i === j.chunk_i ? "c" : ""}">${human(b)}</span>`).join("");
+    // checking reads both copies: show each side with its own progress and the speed it is really reading at
+    let etaCheck = 0;
+    $("#bsides", m.el).innerHTML = !hashing ? "" : [["src", src], ["dst", dst]].map(([k, end]) => {
+      const done = j["hashed_" + k] || 0, all = (j.hash_total || 0) / 2, speed = j["busy_" + k] ? done / j["busy_" + k] : 0;
+      if (speed) etaCheck = Math.max(etaCheck, (all - done) / speed);
+      const who = end.loc === "phone" ? phoneName() : driveLabel(end.path);
+      return `<div class="side"><div><span>Reading ${k === "src" ? "the source" : "the copy"} (${esc(who)})</span><span>${human(done)} of ${human(all)}${speed ? " · " + human(speed) + "/s" : ""}</span></div><div class="bar"><i style="width:${all ? Math.min(100, done / all * 100).toFixed(1) : 0}%"></i></div></div>`;
+    }).join("");
     const rows = [];
     if (j.state === "scanning") rows.push(["Looking at", esc(j.name || "…")]);
     else if (hashing) {
-      rows.push(["Checked", `${human(doneB)} of ${human(total)}`]);
       rows.push(["Method", "Reading both copies and comparing every byte (" + (j.hash_algo === "md5" ? "MD5" : "SHA-256") + ")"]);
       if (j.note) rows.push(["Now", esc(j.note)]);
-      else { if (sp > 0) rows.push(["Speed", human(sp) + "/s"]); if (eta > 2) rows.push(["Time left", fmtEta(eta)]); }
+      else if (etaCheck > 2) rows.push(["Time left", fmtEta(etaCheck)]);
+      if (j.cached_reads) rows.push(["Note", `${j.cached_reads.toLocaleString()} read(s) may have come from memory: this drive can't be read directly`]);
     } else {
-      if (j.chunk_n > 1) rows.push(["Chunk", `${Math.min(j.chunk_i + 1, j.chunk_n)} of ${j.chunk_n}${chunk ? ` (${chunk} GB each)` : ""}`]);
+      if (j.chunk_n > 1) rows.push(["Chunk", `${Math.min(j.chunk_i + 1, j.chunk_n)} of ${j.chunk_n}`]);
       rows.push(["Copied", `${human(doneB)} of ${human(total)}`]);
       if (j.files_done || j.chunk_n > 1) rows.push(["Files", `${(j.files_done || 0).toLocaleString()} of ${(j.files_total || 0).toLocaleString()}`]);
       else rows.push(["Files", `${(j.files_total || 0).toLocaleString()}`]);
@@ -1025,19 +1081,25 @@ async function runBackup(src, dst, chunk, jobId, opts = {}) {
     const corrupt = res.flatMap(r => (r.corrupt || []).map(x => r.name + "/" + x));
     const corrN = res.reduce((a, r) => a + (r.corrupt_n || 0), 0), fixedN = res.reduce((a, r) => a + (r.fixed_n || 0), 0);
     const byteChecked = res.length && res.every(r => r.checked);
+    const renamed = res.flatMap(r => r.renamed || []), renamedN = res.reduce((a, r) => a + (r.renamed_n || 0), 0);
+    const renamedHtml = renamed.length ? `<div style="margin-top:6px">Windows can't keep ${renamedN.toLocaleString()} name${renamedN === 1 ? "" : "s"}, so ${renamedN === 1 ? "it was" : "they were"} saved as:</div><div class="miss">${esc(renamed.map(([a, b]) => a + "  →  " + b).join("\n"))}</div>` : "";
     const missN = res.reduce((a, r) => a + r.missing_n + r.wrong_n + (r.corrupt_n || 0), 0);
     let body;
     if (ok) body = `<div class="result"><div class="badge ok">✓</div><div><h2 style="margin:0 0 6px">Copied and checked</h2>
         <div>${byteChecked ? `<b>${files.toLocaleString()} file${files === 1 ? "" : "s"} copied and checked byte-for-byte</b>` : `All <b>${files.toLocaleString()} file${files === 1 ? "" : "s"}</b>`} (${human(bytes)}) are in<b>${esc(displayPath(dst.loc, dst.path))}</b>${byteChecked ? ", each with the same content as on the source." : ", each the same size as on the source."}</div>
         ${fixedN ? `<div class="muted" style="margin-top:6px">${fixedN.toLocaleString()} changed on the way and ${fixedN === 1 ? "was" : "were"} copied again; ${fixedN === 1 ? "it matches" : "they match"} now.</div>` : ""}
         ${skipped ? `<div class="muted" style="margin-top:6px">${skipped.toLocaleString()} were already there from before${byteChecked ? ", and were checked too" : ", so they were left as they were"}.</div>` : ""}
+        ${renamedHtml}
+        ${j.cached_reads ? `<div class="muted" style="margin-top:6px">${j.cached_reads.toLocaleString()} read(s) may have come from memory, because this drive can't be read directly.</div>` : ""}
         ${j.errors?.length ? `<div class="muted" style="margin-top:6px">${esc(j.errors[0])}</div>` : ""}</div></div>`;
     else if (j.state === "cancelled") body = `<div class="result"><div class="badge bad">■</div><div><h2 style="margin:0 0 6px">Copy stopped</h2>
         <div>${human(j.done)} of ${human(j.total)} was copied. Run the same copy again to carry on: files that are already there are skipped.</div></div></div>`;
     else body = `<div class="result"><div class="badge bad">!</div><div><h2 style="margin:0 0 6px">${missN ? `${missN.toLocaleString()} file${missN === 1 ? " didn't" : "s didn't"} copy` : "The copy didn't finish"}</h2>
         <div>${missN ? `These aren't at the destination, or their size or contents don't match.${corrN ? " Files marked <b>changed</b> were copied again but still differ from the source, so the drive or cable may be unreliable." : ""} Press <b>Copy missing files</b> to try them again.` : esc((j.errors || [])[0] || "Something went wrong.")}</div>
+        ${renamedHtml}
         ${j.kept ? `<div style="margin-top:6px">${j.kept.toLocaleString()} file(s) already at the destination differ and were left alone. <b>Copy missing files</b> replaces them.</div>` : ""}
         ${missing.length || wrong.length || corrupt.length ? `<div class="miss">${[...missing.map(x => "missing  " + x), ...wrong.map(x => "size off " + x), ...corrupt.map(x => "changed  " + x)].map(esc).join("\n")}</div>` : ""}</div></div>`;
+    m.el.dataset.finished = "1"; m.el.dataset.job = job.id;
     m.el.innerHTML = `<div class="bd">${body}</div><div class="ft">
       <button class="btn" id="bopen">Open ${esc(dstTitle)}</button><span style="flex:1"></span>
       ${ok ? "" : `<button class="btn go" id="bretry">${missN || j.state === "cancelled" ? "Copy missing files" : "Try again"}</button>`}
@@ -1309,7 +1371,7 @@ listEl.addEventListener("contextmenu", e => {
 
 // ------------------------------------------------------------------ keyboard
 addEventListener("keydown", e => {
-  if (document.querySelector(".scrim")) return;
+  if (document.querySelector('.scrim:not([style*="none"])')) return;
   const typing = e.target.matches("input, select, textarea");
   if (e.altKey && e.key === "ArrowLeft") { e.preventDefault(); return goBack(); }
   if (e.altKey && e.key === "ArrowRight") { e.preventDefault(); return goFwd(); }
@@ -1381,6 +1443,7 @@ async function press(el, text, act = () => el.click()) {
   const rip = $("#agrip"); rip.classList.remove("go"); void rip.offsetWidth;
   rip.style.left = AG.x + "px"; rip.style.top = AG.y + "px"; if (!calm.matches) rip.classList.add("go");
   await pace(200); await hold();
+  if (!el.isConnected) throw new Error("the screen changed before that could be pressed");
   act();
 }
 const dblclick = el => () => el.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
@@ -1455,14 +1518,20 @@ async function pickDest(dlg, loc, path, existing) {   // click through the Copy 
 async function agentCopy(c) {
   await walkTo(c.loc, c.path);
   await selectNames(c.names);
-  await press($("#copyto"), "Pressing Copy to…");
+  S.agentOpen = true;
+  try { await press($("#copyto"), "Pressing Copy to…"); } finally { S.agentOpen = false; }
   const dlg = [...document.querySelectorAll(".dlg.copy")].pop();
   let id;
   try {
     await pickDest(dlg, c.dst_loc, c.dst, c.dst_exists);
-    const box = $("#pchunk", dlg);
-    if (!!c.chunk_gb !== box.checked) await press(box, c.chunk_gb ? "Copying in chunks" : "Turning chunks off");
-    if (c.chunk_gb) { const sel = $("#pchunksize", dlg); await press(sel, `${c.chunk_gb} GB chunks`, () => { sel.value = String(c.chunk_gb); }); }
+    const box = $("#pchunk", dlg), want = c.chunk_count || c.chunk_gb;
+    if (!!want !== box.checked) await press(box, want ? "Copying in chunks" : "Turning chunks off");
+    if (want) {
+      const mode = $("#pmode", dlg), num = $("#pnum", dlg), by = c.chunk_count ? "n" : "gb";
+      if (mode.value !== by) await press(mode, c.chunk_count ? "Splitting by number" : "Splitting by size", () => { mode.value = by; mode.dispatchEvent(new Event("change")); });
+      await press(num, c.chunk_count ? `${want} chunks` : `${want} GB chunks`, () => { num.value = want; num.dispatchEvent(new Event("input")); });
+      await pace(900);   // long enough to see the chunk sizes
+    }
     const go = $("#pgo", dlg);
     let started; const job = new Promise(r => started = r);
     await press(go, "Starting the copy", () => { S.agentCopy = { check: c.check, started }; go.click(); });
@@ -1509,7 +1578,11 @@ async function agentDo(c) {
     if (AG.paused) throw new Error("the user paused the assistant");
     if (Date.now() - AG.userAt < 4000) throw new Error("the user is using the window right now; try again shortly");
     result = await performing(async () => {
-      for (const d of document.querySelectorAll(".dlg.prog[data-agent-done]")) await press($("#bnext", d), "Closing the finished copy");
+      for (const d of document.querySelectorAll('.scrim:not([style*="none"]) .dlg.prog[data-finished]')) {
+        if (d.dataset.agentDone) await press($("#bnext", d), "Closing the finished copy");
+        // anything else (a failure, the user's own copy) is only put aside: "Show result" in the panel brings it back
+        else { showAgent(true); await press(d, "Putting this result aside", () => { d.parentElement.style.display = "none"; }); }
+      }
       if (c.action !== "cancel" && document.querySelector('.scrim:not([style*="none"]), .menu, input.rn'))
         throw new Error("a dialog or menu is open in the window");
       return { ok: true, ...(await ACTS[c.action](c)) };
@@ -1548,22 +1621,27 @@ function agentFeed(events) {
 }
 function agentJobs(jobs) {
   const box = $("#agjobs"), ids = new Set(jobs.map(j => j.id));
-  box.querySelectorAll(".agjob").forEach(el => ids.has(el.dataset.job) || el.remove());
+  box.querySelectorAll(".agjob").forEach(el => ids.has(el.dataset.job) || document.querySelector(`.dlg.prog[data-job="${el.dataset.job}"]`) || el.remove());
   $("#agnone").hidden = !!jobs.length;
   for (const j of jobs) {
     let el = box.querySelector(`[data-job="${j.id}"]`);
     if (!el) {   // updated in place afterwards, so Cancel never moves under the pointer
       el = document.createElement("div"); el.className = "agjob"; el.dataset.job = j.id;
-      el.innerHTML = `<div class="t"></div><div class="bar"><i></i></div><div class="s"></div><button class="btn">Cancel</button>`;
+      el.innerHTML = `<div class="t"></div><div class="bar"><i></i></div><div class="s"></div><button class="btn">Cancel</button><button class="btn show" hidden>Show result</button>`;
       $(".btn", el).onclick = e => api("/api/cancel", { id: j.id, by: e.isTrusted ? "you" : "assistant" }).catch(x => toast(x.message, true));
+      $(".show", el).onclick = () => { const d = document.querySelector(`.dlg.prog[data-job="${j.id}"]`); if (d) d.parentElement.style.display = ""; };
       box.appendChild(el);
     }
     const pct = j.total ? Math.min(100, j.done / j.total * 100) : j.state === "done" ? 100 : 0;
     $(".t", el).textContent = `${j.name || "Copy"} → ${j.dst}${j.by === "assistant" ? "  (assistant)" : ""}`;
     $(".bar i", el).style.width = pct.toFixed(1) + "%";
     $(".s", el).textContent = [j.state, `${Math.floor(pct)}%`, j.total ? `${human(j.done)} of ${human(j.total)}` : "",
-      j.speed ? human(j.speed) + "/s" : "", j.kept ? `${j.kept} existing left alone` : "", j.bad ? `${j.bad} not right` : "", ...j.errors].filter(Boolean).join(" · ");
+      j.speed && !j.sides?.length ? human(j.speed) + "/s" : "", j.kept ? `${j.kept} existing left alone` : "", j.renamed ? `${j.renamed} renamed for Windows` : "",
+      j.chunks?.length > 1 ? `chunk ${Math.min(j.chunk_i + 1, j.chunks.length)} of ${j.chunks.length} (${j.chunks.map(human).join(", ")})` : "",
+      ...(j.sides || []).map((x, i) => `${i ? "copy" : "source"} read ${human(x.done)} of ${human(x.total)} at ${human(x.speed)}/s`), j.bad ? `${j.bad} not right` : "", ...j.errors].filter(Boolean).join(" · ");
     $(".btn", el).hidden = j.finished;
+    // a panel job that leaves the server list keeps its card while its result is only put aside
+    $(".show", el).hidden = !document.querySelector(`.scrim[style*="none"] .dlg.prog[data-finished][data-job="${j.id}"]`);
   }
 }
 const viewNow = () => ({ loc: S.loc, path: S.path, sel: [...S.sel], title: titleOf(S.loc, S.path) });
